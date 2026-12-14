@@ -200,6 +200,7 @@ pub fn delete_to_recycle_bin(paths: Vec<String>) -> Result<(), AppError> {
 static LAUNCH_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
 /// Sets the arguments `get_launch_action` reports (once, at start-up).
+#[cfg(windows)]
 pub fn set_launch_args(args: Vec<String>) {
     let _ = LAUNCH_ARGS.set(args);
 }
@@ -252,6 +253,7 @@ pub fn get_engine_info() -> EngineInfo {
     use crate::engine::format_router;
     let extensions = format_router::readable_extensions();
     let open_extensions = format_router::open_extensions();
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut formats: Vec<String> = [
         "9Z", "ZIP", "7Z", "TAR", "GZ", "BZ2", "XZ", "ZST", "LZ4", "BR",
     ]
