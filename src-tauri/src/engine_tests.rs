@@ -77,6 +77,7 @@ mod tests {
                 task_id: format!("test_comp_{:?}", fmt),
                 recovery: Default::default(),
                 encrypt_names: true,
+                advanced: Default::default(),
             };
 
             compress::compress_archive(comp_opts, cancel_flag.clone(), &channel)
@@ -110,6 +111,7 @@ mod tests {
                 overwrite: true,
                 task_id: format!("test_ext_{:?}", fmt),
                 entries: None,
+                allow_large: false,
             };
 
             extract::extract_archive(ext_opts, cancel_flag, &channel)

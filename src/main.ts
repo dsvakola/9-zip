@@ -5,7 +5,8 @@
  */
 import { open, save, message, ask } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import { getCurrentWindow, PhysicalSize } from "@tauri-apps/api/window";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   IS_WINDOWS,
   SEP,
@@ -46,6 +47,9 @@ import {
   pathExists,
   archiveProperties,
   getStartFolder,
+  getEngineInfo,
+  detectArchive,
+  type ExtractOptions,
   type ArchiveInfo,
   type KnownFolders,
   registerShellMenu,
@@ -54,6 +58,9 @@ import {
   type CompressionFormat,
   type CompressionLevel,
   type RecoveryLevel,
+  type UpdateMode,
+  type ArchiveChange,
+  modifyArchive,
   type DriveItem,
   type FileItem,
   type ArchiveEntry,
@@ -72,6 +79,51 @@ let archiveRows: ArchiveEntry[] = [];
 let selectedPaths = new Set<string>();
 let activeTaskId: string | null = null;
 let repairNotice: string | null = null;
+
+/**
+ * Archives opened from inside other archives (an ISO that holds a ZIP): the
+ * outer ones, so Up and Back return to them. The inner archive itself is a
+ * temporary copy; `activeArchiveLabel` is the path shown to the user.
+ */
+interface OuterArchive {
+  path: string;
+  label: string;
+  folder: string;
+  entries: ArchiveEntry[];
+}
+let archiveStack: OuterArchive[] = [];
+let activeArchiveLabel: string | null = null;
+
+/** Extensions that open inside 9-zip (filled from the engine at start). */
+let archiveExtensions = new Set<string>([
+  "9z", "zip", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "tzst", "lz4", "br",
+]);
+/** Every extension the engine can read, for the Open Archive dialog. */
+let readableExtensions: string[] = [...archiveExtensions];
+
+/** True when the 7-Zip engine (7z.dll) is present: 7-Zip's options and WIM. */
+let sevenZipEngine = false;
+/** Formats written by the 7-Zip engine, with all of 7-Zip's options. */
+const ENGINE_FORMATS = ["7z", "zip", "tar", "wim"];
+const METHODS: Record<string, string[]> = {
+  "7z": ["LZMA2", "LZMA", "PPMd", "BZip2", "Deflate", "Copy"],
+  zip: ["Deflate", "Deflate64", "BZip2", "LZMA", "PPMd", "Copy"],
+};
+
+async function loadEngineInfo() {
+  try {
+    const info = await getEngineInfo();
+    sevenZipEngine = info.sevenZip;
+    document.querySelectorAll<HTMLOptionElement>("option.needs-engine").forEach((o) => {
+      o.hidden = !sevenZipEngine;
+      o.disabled = !sevenZipEngine;
+    });
+    archiveExtensions = new Set(info.openExtensions.map((e) => e.toLowerCase()));
+    readableExtensions = info.extensions;
+  } catch (err) {
+    console.warn("Engine info not available:", err);
+  }
+}
 
 // DOM - ADDRESS & CONTROLS
 const selectDrives = document.getElementById("select-drives") as HTMLSelectElement;
@@ -112,6 +164,14 @@ const compressSummary = document.getElementById("compress-summary") as HTMLDivEl
 const nineZAdvisory = document.getElementById("nine-z-advisory") as HTMLDivElement;
 const selectRecovery = document.getElementById("select-recovery") as HTMLSelectElement;
 const btnStartCompress = document.getElementById("btn-start-compress") as HTMLButtonElement;
+const sevenOptions = document.getElementById("seven-options") as HTMLFieldSetElement;
+const selectMethod = document.getElementById("select-method") as HTMLSelectElement;
+const selectDictionary = document.getElementById("select-dictionary") as HTMLSelectElement;
+const selectWord = document.getElementById("select-word") as HTMLSelectElement;
+const selectSolid = document.getElementById("select-solid") as HTMLSelectElement;
+const inputVolume = document.getElementById("input-volume") as HTMLInputElement;
+const selectUpdateMode = document.getElementById("select-update-mode") as HTMLSelectElement;
+const compressSfx = document.getElementById("compress-sfx") as HTMLInputElement;
 const btnCloseCompress = document.getElementById("btn-close-compress") as HTMLButtonElement;
 const btnCancelCompressDialog = document.getElementById("btn-cancel-compress-dialog") as HTMLButtonElement;
 
@@ -182,6 +242,28 @@ async function withPassword<T>(archivePath: string, run: (password?: string) => 
     }
   }
 }
+/**
+ * Extracts with the password questions of `withPassword`, and asks first
+ * when the archive would unpack to far more than its own size (a possible
+ * "zip bomb") or to more than the free space.
+ */
+async function extractChecked(options: Omit<ExtractOptions, "password" | "allowLarge">): Promise<void> {
+  let allowLarge = false;
+  for (;;) {
+    try {
+      await withPassword(options.archivePath, (password) =>
+        extractArchiveFiles({ ...options, password, allowLarge }, handleProgressUpdate)
+      );
+      return;
+    } catch (err: unknown) {
+      const e = err as { code?: string; message?: string };
+      if (e.code !== "large_unpack" || allowLarge) throw err;
+      const go = await ask(`${e.message}\n\nExtract anyway?`, { title: "9-zip", kind: "warning" });
+      if (!go) throw new Error("Nothing was extracted.");
+      allowLarge = true;
+    }
+  }
+}
 const extractOverwrite = document.getElementById("extract-overwrite") as HTMLInputElement;
 const btnStartExtract = document.getElementById("btn-start-extract") as HTMLButtonElement;
 const btnCloseExtract = document.getElementById("btn-close-extract") as HTMLButtonElement;
@@ -232,8 +314,9 @@ const btnCloseAboutBtn = document.getElementById("btn-close-about-btn") as HTMLB
 
 // DIALOGS: native Windows message boxes titled "9-zip".
 const openMessages: Promise<unknown>[] = [];
-async function notify(text: string): Promise<void> {
-  const kind = /error|failed|cannot|unable/i.test(text) ? "error" : "info";
+async function notify(text: string, ok = false): Promise<void> {
+  // "There are no errors." is good news: the caller says so with `ok`.
+  const kind = !ok && /error|failed|cannot|unable/i.test(text) ? "error" : "info";
   const shown = message(text, { title: "9-zip", kind });
   openMessages.push(shown);
   await shown;
@@ -270,26 +353,42 @@ async function initApp() {
   // The window starts hidden (tauri.conf.json) so Explorer commands can show
   // just their dialog. Never leave it hidden if something goes wrong.
   const safety = setTimeout(() => getCurrentWindow().show(), 4000);
-  await loadDrives();
   setupEventListeners();
+  await loadEngineInfo();
+  // Status bar, bottom right: "Vidyasagar Academy | v<version>" (version from tauri.conf.json).
+  getAppVersion()
+    .then((v) => {
+      const brand = document.getElementById("status-brand");
+      if (brand) brand.textContent = `Vidyasagar Academy | v${v}`;
+    })
+    .catch(() => {});
 
   // Check if launched with a context menu argument or file association
+  // (this is quick, so it goes first: the window can then appear at once and
+  // the drive list, which can be slow, fills in afterwards).
   try {
     const launchAction = await getLaunchAction();
     if (launchAction) {
       if (EXPLORER_COMMANDS.includes(launchAction.action)) {
         clearTimeout(safety);
+        await loadDrives();
         await runExplorerCommand(launchAction.action, launchAction.targetPaths);
         return;
       }
       await getCurrentWindow().show();
       clearTimeout(safety);
+      await loadDrives();
       await handleLaunchAction(launchAction.action, launchAction.targetPaths);
       return;
     }
   } catch (err) {
     console.warn("No launch action:", err);
   }
+
+  // Show the window right away; the drives load while it is already visible.
+  await getCurrentWindow().show();
+  clearTimeout(safety);
+  await loadDrives();
 
   // Default start: the folder of the shortcut that opened 9-zip (a shortcut
   // on the Desktop shows the Desktop), otherwise the first drive.
@@ -299,8 +398,6 @@ async function initApp() {
   } catch {
     // Keep the drive.
   }
-  await getCurrentWindow().show();
-  clearTimeout(safety);
   await navigateTo(currentPath);
 }
 
@@ -339,6 +436,10 @@ async function showAsDialog(modal: HTMLElement, title: string) {
   // Let the dialog lay out at its natural size (animation frames do not run
   // while the window is hidden, so wait with a timer).
   await new Promise((done) => setTimeout(done, 30));
+  // Work that finished within that moment (a small archive tested, for
+  // example) has already closed its dialog: show no empty window behind the
+  // result message.
+  if (modal.classList.contains("hidden")) return;
   const win = getCurrentWindow();
   await win.setTitle(`${title} - 9-zip`);
   // Like a 7-Zip dialog: fixed size, close button only.
@@ -346,20 +447,32 @@ async function showAsDialog(modal: HTMLElement, title: string) {
   await win.setMaximizable(false);
   await win.setMinimizable(false);
   if (box) {
-    const rect = box.getBoundingClientRect();
-    // A dialog that closed straight away (after an error) has no size.
-    if (rect.width > 0 && rect.height > 0) {
-      await win.setSize(new LogicalSize(Math.ceil(rect.width), Math.ceil(rect.height)));
-    }
-    // Whenever the dialog grows or shrinks (for example the .9z notice
-    // appears or disappears with the format), the window follows it.
+    // The dialog has a fixed width in dialog mode (styles.css). Its width is
+    // read from the style, never from the window: at display scales such as
+    // 110% or 125% the window comes out a fraction of a pixel narrower than
+    // asked, the dialog then shrank with it, the window followed, and so on
+    // until only a thin strip was left.
+    const width = Math.max(320, Math.ceil(parseFloat(getComputedStyle(box).width) || 520));
+    box.style.width = `${width}px`;
+    let lastHeight = 0;
+    const fit = async () => {
+      const height = Math.ceil(box.getBoundingClientRect().height);
+      // A dialog that closed straight away (after an error) has no size.
+      if (height <= 0 || Math.abs(height - lastHeight) < 2) return;
+      lastHeight = height;
+      // CSS pixels times devicePixelRatio = screen pixels. devicePixelRatio
+      // includes Windows' "Text size" setting as well as the display scale;
+      // the window's own scale factor (LogicalSize) leaves the text size out,
+      // so with text at 128% the window was far too small for the dialog.
+      const ratio = window.devicePixelRatio || 1;
+      const fitHeight = Math.min(height, window.screen.availHeight);
+      await win.setSize(new PhysicalSize(Math.ceil(width * ratio), Math.ceil(fitHeight * ratio)));
+    };
+    await fit();
+    // Whenever the dialog grows or shrinks in height (for example the .9z
+    // notice appears or disappears with the format), the window follows it.
     dialogResizeWatch?.disconnect();
-    dialogResizeWatch = new ResizeObserver(() => {
-      const now = box.getBoundingClientRect();
-      if (now.width > 0 && now.height > 0) {
-        win.setSize(new LogicalSize(Math.ceil(now.width), Math.ceil(now.height)));
-      }
-    });
+    dialogResizeWatch = new ResizeObserver(() => void fit());
     dialogResizeWatch.observe(box);
   }
   await win.center();
@@ -413,9 +526,9 @@ async function handleLaunchAction(action: string, paths: string[]) {
       selectFormat.value = format;
       selectFormat.dispatchEvent(new Event("change"));
     }
-  } else if (action === "quick_9z" || action === "quick_zip") {
+  } else if (action === "quick_9z" || action === "quick_zip" || action === "quick_7z") {
     await navigateTo(parentFolder(first));
-    await quickAdd(paths, action === "quick_9z" ? "9z" : "zip");
+    await quickAdd(paths, action.replace("quick_", "") as "9z" | "zip" | "7z");
   } else if (action === "hash") {
     await navigateTo(parentFolder(first));
     selectedPaths.add(first);
@@ -426,8 +539,8 @@ async function handleLaunchAction(action: string, paths: string[]) {
   }
 }
 
-/** Explorer's "Add to <name>.9z / .zip": no dialog, default settings, never overwrites. */
-async function quickAdd(paths: string[], format: "9z" | "zip") {
+/** Explorer's "Add to <name>.9z / .zip / .7z": no dialog, default settings, never overwrites. */
+async function quickAdd(paths: string[], format: "9z" | "zip" | "7z") {
   const folder = trimSep(parentFolder(paths[0]));
   const base =
     paths.length === 1
@@ -497,6 +610,7 @@ async function loadDrives() {
 // 2. NAVIGATION
 async function navigateTo(target: string) {
   selectedPaths.clear();
+  archiveStack = [];
   const isArchive = isArchiveFilename(target);
 
   if (isArchive) {
@@ -506,6 +620,7 @@ async function navigateTo(target: string) {
 
   isInsideArchive = false;
   activeArchivePath = null;
+  activeArchiveLabel = null;
   archiveBanner.classList.add("hidden");
   addressTypeIcon.innerHTML = '<path d="M2 3h4l2 2h6v8H2z" fill="#f5c542"/>';
 
@@ -521,6 +636,22 @@ async function navigateTo(target: string) {
     inputPath.value = currentPath;
     renderGrid();
   } catch {
+    // A file, not a folder: an archive found by its contents (an installer,
+    // a file with a wrong or missing extension) opens inside 9-zip; any
+    // other file is shown selected in its folder.
+    if (await pathExists(normalized)) {
+      if (await detectArchive(normalized).catch(() => null)) {
+        await openArchive(normalized);
+        return;
+      }
+      const folder = parentFolder(normalized);
+      if (folder && !samePath(folder, normalized)) {
+        await navigateTo(folder);
+        selectedPaths.add(normalized);
+        updateRowSelections();
+        return;
+      }
+    }
     // If target directory failed, fallback gracefully to C:\ (Linux: /)
     try {
       currentFiles = await listDirectory(DEFAULT_ROOT);
@@ -534,13 +665,18 @@ async function navigateTo(target: string) {
   }
 }
 
-async function openArchive(archivePath: string) {
+/**
+ * Opens an archive inside 9-zip. `label` is the path shown for an archive
+ * opened from inside another one (its real path is a temporary copy).
+ */
+async function openArchive(archivePath: string, label: string = archivePath) {
   try {
     isInsideArchive = true;
     activeArchivePath = archivePath;
-    inputPath.value = archivePath + SEP;
+    activeArchiveLabel = label;
+    inputPath.value = label + SEP;
     archiveBanner.classList.remove("hidden");
-    archiveBannerName.textContent = baseName(archivePath);
+    archiveBannerName.textContent = baseName(label);
     addressTypeIcon.innerHTML = '<path d="M2 2h12v12H2zm5 2v2h2V4zm0 3v2h2V7zm-2 5h6v1H5z" fill="#e67e22"/>';
 
     // Check if .9z
@@ -560,10 +696,57 @@ async function openArchive(archivePath: string) {
     renderArchiveGrid();
   } catch (err: unknown) {
     notify("Cannot open archive: " + (err as Error).message);
+    // An archive inside an archive that cannot be opened: stay in the outer one.
+    if (returnToOuterArchive()) return;
     isInsideArchive = false;
     archiveBanner.classList.add("hidden");
     await navigateTo(parentFolder(archivePath));
   }
+}
+
+/**
+ * Like 7-Zip: an archive inside the open archive (a ZIP inside an ISO) is
+ * extracted to a temporary folder and opened; Up returns to the outer one.
+ */
+async function openNestedArchive(entry: ArchiveEntry) {
+  if (!activeArchivePath) return;
+  const outer = activeArchivePath;
+  const outerLabel = activeArchiveLabel ?? outer;
+  showProgressModal("Opening...");
+  let files: string[];
+  try {
+    files = await withPassword(outer, (pw) => extractForDrag(outer, [entry.path], pw, handleProgressUpdate));
+  } catch (err: unknown) {
+    notify("Cannot open " + entry.name + ": " + (err as Error).message);
+    return;
+  } finally {
+    hideProgressModal();
+  }
+  archiveStack.push({ path: outer, label: outerLabel, folder: archiveFolder, entries: currentArchiveEntries });
+  selectedPaths.clear();
+  await openArchive(files[0], outerLabel + SEP + entry.path.replace(/\//g, SEP));
+}
+
+/** Goes back from an archive opened inside another one; false when there is none. */
+function returnToOuterArchive(): boolean {
+  const outer = archiveStack.pop();
+  if (!outer) return false;
+  isInsideArchive = true;
+  activeArchivePath = outer.path;
+  activeArchiveLabel = outer.label;
+  currentArchiveEntries = outer.entries;
+  selectedPaths.clear();
+  archiveBanner.classList.remove("hidden");
+  archiveBannerName.textContent = baseName(outer.label);
+  nineZSealBadge.classList.add("hidden");
+  archiveFolder = outer.folder;
+  renderArchiveGrid();
+  return true;
+}
+
+/** The archive file the user opened (the outermost one when archives are nested). */
+function outermostArchive(): string | null {
+  return archiveStack.length > 0 ? archiveStack[0].path : activeArchivePath;
 }
 
 function renderGrid() {
@@ -656,6 +839,7 @@ function buildArchiveRows(): ArchiveEntry[] {
     };
     if (slash < 0 && entry.modified) row.modified = entry.modified;
     if (!entry.isDir) row.size += entry.size;
+    if (entry.encrypted) row.encrypted = true;
     folders.set(folderPath, row);
   }
   const byName = (a: ArchiveEntry, b: ArchiveEntry) =>
@@ -672,7 +856,8 @@ function enterArchiveFolder(folder: string) {
 function renderArchiveGrid() {
   archiveRows = buildArchiveRows();
   if (activeArchivePath) {
-    inputPath.value = activeArchivePath + SEP + (archiveFolder ? archiveFolder.replace(/\//g, SEP) + SEP : "");
+    inputPath.value =
+      (activeArchiveLabel ?? activeArchivePath) + SEP + (archiveFolder ? archiveFolder.replace(/\//g, SEP) + SEP : "");
   }
   gridBody.innerHTML = "";
   if (archiveRows.length === 0) {
@@ -685,6 +870,7 @@ function renderArchiveGrid() {
   for (const entry of archiveRows) {
     const tr = document.createElement("tr");
     tr.dataset.path = entry.path;
+    const innerArchive = !entry.isDir && isArchiveFilename(entry.name || entry.path);
     if (selectedPaths.has(entry.path)) {
       tr.classList.add("selected");
     }
@@ -692,20 +878,27 @@ function renderArchiveGrid() {
     tr.innerHTML = `
       <td class="col-name">
         <div class="grid-name-cell">
-          <svg class="grid-icon ${entry.isDir ? "folder" : "file"}" viewBox="0 0 16 16">
+          <svg class="grid-icon ${entry.isDir ? "folder" : innerArchive ? "archive" : "file"}" viewBox="0 0 16 16">
             ${
               entry.isDir
                 ? '<path d="M2 3h4l2 2h6v8H2z"/>'
+                : innerArchive
+                ? '<path d="M2 2h12v12H2zm5 2v2h2V4zm0 3v2h2V7zm-2 5h6v1H5z"/>'
                 : '<path d="M3 2h7l4 4v8H3z"/>'
             }
           </svg>
           <span>${escapeHtml(entry.name || entry.path)}</span>
+          ${
+            entry.encrypted
+              ? '<svg class="enc-mark" viewBox="0 0 16 16" role="img" aria-label="Encrypted"><title>Encrypted (needs a password)</title><path d="M5 7V5a3 3 0 0 1 6 0v2h1v7H4V7zm1.5 0h3V5a1.5 1.5 0 0 0-3 0z"/></svg>'
+              : ""
+          }
         </div>
       </td>
       <td class="col-size">${entry.isDir ? "" : formatBytes(entry.size)}</td>
       <td class="col-packed">${entry.isDir || entry.packedKnown === false ? "" : formatBytes(entry.compressedSize)}</td>
       <td class="col-modified">${formatDate(entry.modified)}</td>
-      <td class="col-attributes">${entry.isDir ? "D" : "A"}</td>
+      <td class="col-attributes">${entry.isDir ? "D" : "A"}${entry.encrypted ? " +" : ""}</td>
       <td class="col-crc">${entry.crc32 || ""}</td>
     `;
 
@@ -743,6 +936,7 @@ async function dragOut(e: DragEvent, path: string) {
     updateRowSelections();
   }
   const list = selectionList();
+  draggingOut = true;
   try {
     if (isInsideArchive && activeArchivePath) {
       const archive = activeArchivePath;
@@ -753,8 +947,12 @@ async function dragOut(e: DragEvent, path: string) {
     }
   } catch (err: unknown) {
     notify("Cannot drag: " + (err as Error).message);
+  } finally {
+    draggingOut = false;
   }
 }
+/** True while 9-zip's own rows are being dragged, so dropping them back on the window does nothing. */
+let draggingOut = false;
 
 /** Windows list selection: click, Ctrl+click to toggle, Shift+click for a range. */
 let selectionAnchor: string | null = null;
@@ -815,24 +1013,19 @@ function escapeHtml(text: string): string {
   return div.innerHTML;
 }
 
+/**
+ * True for names that open inside 9-zip on a double-click: every type the
+ * engine reads (RAR, ISO, CAB, MSI, WIM, VHD, DMG, ...) and the first part of
+ * a split archive (.001, .part1.rar). Program files (.exe) and documents
+ * (.docx) keep opening in their own program; Ctrl+PgDn opens them inside.
+ */
 function isArchiveFilename(name: string): boolean {
-  const lower = name.toLowerCase();
-  return (
-    lower.endsWith(".9z") ||
-    lower.endsWith(".zip") ||
-    lower.endsWith(".7z") ||
-    lower.endsWith(".tar") ||
-    lower.endsWith(".tar.gz") ||
-    lower.endsWith(".tgz") ||
-    lower.endsWith(".tar.bz2") ||
-    lower.endsWith(".tar.xz") ||
-    lower.endsWith(".tar.zst") ||
-    lower.endsWith(".tar.lz4") ||
-    lower.endsWith(".tar.br") ||
-    lower.endsWith(".rar") ||
-    lower.endsWith(".iso") ||
-    lower.endsWith(".cab")
-  );
+  const base = baseName(name).toLowerCase();
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0) return false;
+  if (/\.part0*1\.rar$/.test(base) || /\.0*1$/.test(base)) return true;
+  if (/\.part\d+\.rar$/.test(base)) return false;
+  return archiveExtensions.has(base.slice(dot + 1));
 }
 
 // 3. EVENT LISTENERS
@@ -849,6 +1042,7 @@ function setupEventListeners() {
       enterArchiveFolder(cut > 0 ? archiveFolder.slice(0, cut) : "");
       return;
     }
+    if (isInsideArchive && returnToOuterArchive()) return;
     if (isInsideArchive && activeArchivePath) {
       const parent = activeArchivePath.substring(0, activeArchivePath.lastIndexOf(SEP));
       navigateTo(parent || DEFAULT_ROOT);
@@ -865,14 +1059,15 @@ function setupEventListeners() {
 
   // Exit Archive
   btnExitArchive.addEventListener("click", () => {
-    if (activeArchivePath) {
-      const parent = activeArchivePath.substring(0, activeArchivePath.lastIndexOf(SEP));
+    const outer = outermostArchive();
+    if (outer) {
+      const parent = outer.substring(0, outer.lastIndexOf(SEP));
       navigateTo(parent || DEFAULT_ROOT);
     }
   });
 
   // TOOLBAR: Add
-  btnAdd.addEventListener("click", openCompressModal);
+  btnAdd.addEventListener("click", () => (isInsideArchive ? addFilesToOpenArchive() : openCompressModal()));
   const closeCompress = () => {
     modalCompress.classList.add("hidden");
     closeDialogWindow();
@@ -892,11 +1087,10 @@ function setupEventListeners() {
     if (val === "9z") nineZAdvisory.classList.remove("hidden");
     else nineZAdvisory.classList.add("hidden");
     updatePasswordAvailability();
-
-    let out = compressOutputName.value;
-    out = out.replace(/\.(9z|zip|7z|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar\.lz4|tar\.br|tar)$/i, "");
-    compressOutputName.value = `${out}.${val === "gzip" ? "tar.gz" : val === "bzip2" ? "tar.bz2" : val === "xz" ? "tar.xz" : val === "zstd" ? "tar.zst" : val === "lz4" ? "tar.lz4" : val === "brotli" ? "tar.br" : val}`;
+    updateSevenOptions();
+    setOutputExtension();
   });
+  compressSfx.addEventListener("change", setOutputExtension);
   btnStartCompress.addEventListener("click", executeCompression);
   compressShowPassword.addEventListener("change", () => {
     // Show or hide what is typed in both boxes; nothing is cleared.
@@ -927,7 +1121,8 @@ function setupEventListeners() {
     let target = activeArchivePath;
     if (!target && selectedPaths.size === 1) {
       const sel = Array.from(selectedPaths)[0];
-      if (isArchiveFilename(sel)) target = sel;
+      // Any file: the engine finds archives by their contents too.
+      if (currentFiles.some((f) => f.path === sel && !f.isDir)) target = sel;
     }
     if (!target) {
       notify("Please select or open an archive to test.");
@@ -947,9 +1142,15 @@ function setupEventListeners() {
       return;
     }
     if (isInsideArchive) {
-      notify(
-        "9-zip cannot delete files from inside an archive yet. Extract the archive, delete the files, and create a new archive."
+      const paths = Array.from(selectedPaths);
+      const shown = paths.slice(0, 10).map((p) => "  " + p).join("\n");
+      const more = paths.length > 10 ? `\n  ...and ${paths.length - 10} more` : "";
+      const yes = await ask(
+        `Delete ${paths.length} item(s) from ${baseName(activeArchiveLabel ?? activeArchivePath ?? "")}?\n${shown}${more}\n\n` +
+          "9-zip writes a new archive without them. The old archive goes to the Recycle Bin, so you can get it back.",
+        { title: "9-zip", kind: "warning" }
       );
+      if (yes) await changeArchive({ kind: "delete", paths }, "Deleting...");
       return;
     }
     const paths = Array.from(selectedPaths);
@@ -988,6 +1189,35 @@ function setupEventListeners() {
     document.getElementById(id)?.addEventListener("click", action);
   onMenu("m-open", () => openSelection("open"));
   onMenu("m-open-inside", openSelectionInside);
+  onMenu("m-open-archive", openArchiveDialog);
+  onMenu("m-extract-here", () => extractSelectionQuick(true));
+  onMenu("m-extract-to", () => extractSelectionQuick(false));
+
+  // Files dropped on the window: an archive opens (found by name or by
+  // contents), a folder is shown, other files are shown in their folder.
+  getCurrentWebview()
+    .onDragDropEvent(async (event) => {
+      if (event.payload.type !== "drop" || draggingOut || dialogMode) return;
+      const paths = event.payload.paths;
+      if (paths.length === 0) return;
+      // Dropped on an open archive: offer to add them, as 7-Zip does.
+      if (isInsideArchive && activeArchivePath && archiveStack.length === 0) {
+        const yes = await ask(
+          `Add ${paths.length} item(s) to ${baseName(activeArchivePath)}${archiveFolder ? " (folder " + archiveFolder + ")" : ""}?`,
+          { title: "9-zip", kind: "info" }
+        );
+        if (yes) await addFilesToOpenArchive(paths);
+        return;
+      }
+      if (paths.length === 1) {
+        await openAnyPath(paths[0]);
+        return;
+      }
+      await navigateTo(parentFolder(paths[0]));
+      paths.forEach((p) => selectedPaths.add(p));
+      updateRowSelections();
+    })
+    .catch((err: unknown) => console.warn("Drop not available:", err));
   onMenu("m-view", () => openSelection("open"));
   onMenu("m-edit", () => openSelection("edit"));
   onMenu("m-rename", openRenameModal);
@@ -1169,6 +1399,7 @@ function setupEventListeners() {
     else if (e.key === "Enter" && e.altKey) run(() => btnInfo.click());
     else if (e.key === "Enter") run(() => openSelection("open"));
     else if (e.key === "PageDown" && e.ctrlKey) run(openSelectionInside);
+    else if (e.ctrlKey && key === "o") run(openArchiveDialog);
     else if (e.key === "Backspace") run(() => btnNavUp.click());
     else if (e.key === "F2") run(openRenameModal);
     else if (e.key === "F3") run(() => openSelection("open"));
@@ -1381,6 +1612,11 @@ async function openSelection(verb: "open" | "edit") {
       enterArchiveFolder(entry.path);
       return;
     }
+    // An archive inside the archive opens in 9-zip, as in 7-Zip.
+    if (verb === "open" && isArchiveFilename(entry.name || entry.path)) {
+      await openNestedArchive(entry);
+      return;
+    }
     showProgressModal("Opening...");
     try {
       const archive = activeArchivePath;
@@ -1405,20 +1641,145 @@ async function openSelection(verb: "open" | "edit") {
   }
 }
 
-/** Ctrl+PgDn: open the selected archive inside 9-zip. */
+/**
+ * Ctrl+PgDn: open the selected file inside 9-zip, whatever its name (an
+ * installer .exe, a .docx, a file with no extension), as 7-Zip does.
+ */
 async function openSelectionInside() {
   const list = selectionList();
+  if (isInsideArchive) {
+    const entry = list.length === 1 ? archiveRows.find((e) => e.path === list[0]) : undefined;
+    if (!entry || entry.isDir) {
+      notify("Please select one file to open inside 9-zip.");
+      return;
+    }
+    await openNestedArchive(entry);
+    return;
+  }
   const item = list.length === 1 ? currentFiles.find((f) => f.path === list[0]) : undefined;
-  if (isInsideArchive || !item || !item.isArchive) {
+  if (!item || item.isDir) {
     notify("Please select one archive file to open inside 9-zip.");
     return;
   }
-  await navigateTo(item.path);
+  archiveStack = [];
+  selectedPaths.clear();
+  await openArchive(item.path);
+}
+
+/** Opens any path: a folder, an archive (found by name or by contents) or a file's folder. */
+async function openAnyPath(path: string) {
+  if (isArchiveFilename(path) || (await detectArchive(path).catch(() => null))) {
+    archiveStack = [];
+    selectedPaths.clear();
+    await openArchive(path);
+    return;
+  }
+  await navigateTo(path);
+}
+
+/** File > Open Archive (Ctrl+O): every type the engine can read. */
+async function openArchiveDialog() {
+  const extensions = readableExtensions.filter((e) => /^[a-z0-9_~-]+$/i.test(e));
+  const selected = await open({
+    multiple: false,
+    directory: false,
+    title: "Open archive",
+    defaultPath: isInsideArchive ? undefined : currentPath,
+    filters: [
+      { name: "Archives", extensions },
+      { name: "All files", extensions: ["*"] },
+    ],
+  });
+  if (selected && typeof selected === "string") await openAnyPath(selected);
+}
+
+/**
+ * File > Extract Here / Extract to Folder: the selected archives, or the
+ * open one, go next to the archive file, never replacing existing files.
+ */
+async function extractSelectionQuick(here: boolean) {
+  const jobs: { archive: string; destination: string }[] = [];
+  const place = (archive: string, shown: string, nameFrom: string) => {
+    const folder = parentFolder(shown);
+    jobs.push({ archive, destination: here ? folder : joinPath(folder, archiveStem(nameFrom)) });
+  };
+  if (isInsideArchive && activeArchivePath) {
+    const outer = outermostArchive() ?? activeArchivePath;
+    place(activeArchivePath, outer, activeArchiveLabel ?? activeArchivePath);
+  } else {
+    for (const path of selectionList()) {
+      const item = currentFiles.find((f) => f.path === path);
+      if (item && !item.isDir) place(path, path, path);
+    }
+  }
+  if (jobs.length === 0) {
+    notify("Please select an archive to extract.");
+    return;
+  }
+  for (const job of jobs) await executeDirectExtraction(job.archive, job.destination);
+}
+
+/**
+ * Changes the open archive (7z, zip, tar, wim) as 7-Zip's file manager
+ * does, then shows it again. The old archive goes to the Recycle Bin.
+ */
+async function changeArchive(change: ArchiveChange, title: string): Promise<boolean> {
+  if (!activeArchivePath) return false;
+  if (archiveStack.length > 0) {
+    notify("This archive is inside another archive. Extract it first, then change it.");
+    return false;
+  }
+  if (!sevenZipEngine) {
+    notify("Changing files inside an archive needs the 7-Zip engine (7z.dll), which is not available.");
+    return false;
+  }
+  const archive = activeArchivePath;
+  const taskId = "modify_" + Date.now();
+  activeTaskId = taskId;
+  showProgressModal(title);
+  try {
+    await withPassword(archive, (password) =>
+      modifyArchive({ archivePath: archive, password, taskId, change }, handleProgressUpdate)
+    );
+    currentArchiveEntries = await withPassword(archive, (pw) => listArchive(archive, pw));
+    selectedPaths.clear();
+    renderArchiveGrid();
+    return true;
+  } catch (err: unknown) {
+    notify("Cannot change the archive: " + (err as Error).message);
+    return false;
+  } finally {
+    hideProgressModal();
+    activeTaskId = null;
+  }
+}
+
+/** Add inside an open archive: files chosen in a dialog go into the folder shown. */
+async function addFilesToOpenArchive(paths?: string[]) {
+  let chosen = paths;
+  if (!chosen) {
+    const picked = await open({ multiple: true, directory: false, title: "Add files to the archive" });
+    if (!picked) return;
+    chosen = Array.isArray(picked) ? picked : [picked];
+  }
+  if (chosen.length === 0) return;
+  await changeArchive({ kind: "add", paths: chosen, folder: archiveFolder, mode: "addReplace" }, "Adding...");
 }
 
 function openRenameModal() {
   if (isInsideArchive) {
-    notify("9-zip cannot rename files inside an archive yet.");
+    const list = selectionList();
+    const entry = list.length === 1 ? archiveRows.find((e) => e.path === list[0]) : undefined;
+    if (!entry) {
+      notify("Please select one item to rename.");
+      return;
+    }
+    renameInput.value = entry.name;
+    renameInput.dataset.path = entry.path;
+    modalRename.classList.remove("hidden");
+    renameInput.focus();
+    const dot = entry.isDir ? -1 : entry.name.lastIndexOf(".");
+    renameInput.setSelectionRange(0, dot > 0 ? dot : entry.name.length);
     return;
   }
   const list = selectionList();
@@ -1441,6 +1802,18 @@ async function executeRename() {
   const path = renameInput.dataset.path;
   const newName = renameInput.value.trim();
   if (!path) return;
+  if (isInsideArchive) {
+    if (!newName || /[\\/]/.test(newName)) {
+      notify("Please enter a name without \\ or /.");
+      return;
+    }
+    modalRename.classList.add("hidden");
+    const to = (archiveFolder ? archiveFolder + "/" : "") + newName;
+    if (archivePathKey(to) !== archivePathKey(path)) {
+      await changeArchive({ kind: "rename", from: path, to }, "Renaming...");
+    }
+    return;
+  }
   try {
     const renamed = await renameItem(path, newName);
     modalRename.classList.add("hidden");
@@ -1477,12 +1850,7 @@ async function copyOrMoveSelection(move: boolean) {
     showProgressModal("Extracting...");
     try {
       const archive = activeArchivePath;
-      await withPassword(archive, (password) =>
-        extractArchiveFiles(
-          { archivePath: archive, destination, password, overwrite: false, taskId, entries: list },
-          handleProgressUpdate
-        )
-      );
+      await extractChecked({ archivePath: archive, destination, overwrite: false, taskId, entries: list });
       hideProgressModal();
       showRepairNotice();
       notify(`Extracted ${list.length} item(s) to ${destination}.\nExisting files with the same names were left unchanged.`);
@@ -1587,9 +1955,68 @@ function openCompressModal() {
   selectFormat.value = "9z";
   selectRecovery.value = "normal";
   nineZAdvisory.classList.remove("hidden");
+  compressSfx.checked = false;
+  inputVolume.value = "";
+  selectDictionary.value = "";
+  selectWord.value = "";
+  selectSolid.value = "";
+  selectUpdateMode.value = "addReplace";
   updatePasswordAvailability();
+  updateSevenOptions();
   modalCompress.classList.remove("hidden");
   showAsDialog(modalCompress, "Add to Archive");
+}
+
+/** The archive name's extension follows the format (".exe" for a self-extractor). */
+function setOutputExtension() {
+  const val = selectFormat.value;
+  let out = compressOutputName.value;
+  out = out.replace(/\.(9z|zip|7z|wim|exe|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar\.lz4|tar\.br|tar)$/i, "");
+  const ext =
+    val === "7z" && compressSfx.checked
+      ? "exe"
+      : val === "gzip"
+      ? "tar.gz"
+      : val === "bzip2"
+      ? "tar.bz2"
+      : val === "xz"
+      ? "tar.xz"
+      : val === "zstd"
+      ? "tar.zst"
+      : val === "lz4"
+      ? "tar.lz4"
+      : val === "brotli"
+      ? "tar.br"
+      : val;
+  compressOutputName.value = `${out}.${ext}`;
+}
+
+/** Shows 7-Zip's options for the formats the 7-Zip engine writes. */
+function updateSevenOptions() {
+  const fmt = selectFormat.value;
+  const on = sevenZipEngine && ENGINE_FORMATS.includes(fmt);
+  sevenOptions.classList.toggle("hidden", !on);
+  const methods = METHODS[fmt] ?? [];
+  const before = selectMethod.value;
+  selectMethod.innerHTML = methods.length
+    ? methods.map((m) => `<option value="${m}">${m === "Copy" && fmt === "zip" ? "Store" : m}</option>`).join("")
+    : '<option value="">-</option>';
+  if (methods.includes(before)) selectMethod.value = before;
+  const compressing = methods.length > 0;
+  for (const box of [selectMethod, selectDictionary, selectWord]) box.disabled = !compressing;
+  selectSolid.disabled = fmt !== "7z";
+  compressSfx.disabled = fmt !== "7z";
+  if (fmt !== "7z") compressSfx.checked = false;
+}
+
+/** "700M", "4.5G", "100k" or plain bytes -> bytes (7-Zip's sizes: K = 1024). */
+function parseVolumeSize(text: string): number | undefined | null {
+  const t = text.trim().replace(/\s+/g, "");
+  if (!t) return undefined;
+  const m = t.match(/^(\d+(?:\.\d+)?)([bkmg]?)b?$/i);
+  if (!m) return null;
+  const unit = { "": 1, b: 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[m[2].toLowerCase()] ?? 1;
+  return Math.floor(parseFloat(m[1]) * unit);
 }
 
 /** Like 7-Zip, offer encryption only for formats that support it. */
@@ -1624,7 +2051,22 @@ async function executeCompression() {
     notify("The passwords do not match. Please type the same password in both boxes.");
     return;
   }
-  if (await pathExists(outPath)) {
+  const engine = sevenZipEngine && ENGINE_FORMATS.includes(fmt);
+  const volumeSize = engine ? parseVolumeSize(inputVolume.value) : undefined;
+  if (volumeSize === null || (volumeSize !== undefined && volumeSize < 1024)) {
+    notify('Please enter a part size such as "700M", "4G" or "100k" (at least 1 KB), or leave it empty.');
+    return;
+  }
+  const sfx = engine && fmt === "7z" && compressSfx.checked;
+  if (sfx && volumeSize) {
+    notify("A self-extracting archive cannot be split into parts. Choose one of the two.");
+    return;
+  }
+  // Like 7-Zip: an existing 7z, zip, tar or wim archive is updated with the
+  // chosen update mode. Anything else is replaced, after asking; the old
+  // file goes to the Recycle Bin.
+  const updating = engine && !volumeSize && !sfx;
+  if (!updating && (await pathExists(outPath))) {
     const replace = await ask(`${outPath} already exists. Replace it?`, { title: "9-zip", kind: "warning" });
     if (!replace) return;
   }
@@ -1647,6 +2089,17 @@ async function executeCompression() {
         taskId,
         recovery: selectRecovery.value as RecoveryLevel,
         encryptNames: compressEncryptNames.checked,
+        ...(engine
+          ? {
+              method: selectMethod.value || undefined,
+              dictionary: selectDictionary.disabled ? undefined : selectDictionary.value || undefined,
+              wordSize: selectWord.disabled || !selectWord.value ? undefined : parseInt(selectWord.value, 10),
+              solid: selectSolid.disabled ? undefined : selectSolid.value || undefined,
+              volumeSize,
+              sfx,
+              updateMode: updating ? (selectUpdateMode.value as UpdateMode) : undefined,
+            }
+          : {}),
       },
       handleProgressUpdate
     );
@@ -1673,8 +2126,11 @@ function openExtractModal() {
     return;
   }
   extractSource.value = target;
-  const defaultDest = target.replace(/\.(9z|zip|7z|tar\.gz|tgz|tar\.bz2|tar\.xz|tar\.zst|tar\.lz4|tar\.br|tar)$/i, "");
-  extractDestination.value = defaultDest;
+  // Next to the archive file the user opened, in a folder named after it
+  // (for an archive opened inside another one, next to the outer file).
+  const shown = target === activeArchivePath ? outermostArchive() ?? target : target;
+  const named = target === activeArchivePath ? activeArchiveLabel ?? target : target;
+  extractDestination.value = joinPath(parentFolder(shown), archiveStem(named));
   modalExtract.classList.remove("hidden");
 }
 
@@ -1696,9 +2152,7 @@ async function executeExtraction() {
 
   if (password) archivePasswords.set(archivePath, password);
   try {
-    await withPassword(archivePath, (pw) =>
-      extractArchiveFiles({ archivePath, destination, password: pw, overwrite, taskId }, handleProgressUpdate)
-    );
+    await extractChecked({ archivePath, destination, overwrite, taskId });
     hideProgressModal();
     showRepairNotice();
     await navigateTo(destination);
@@ -1716,9 +2170,7 @@ async function executeDirectExtraction(archivePath: string, destination: string)
   showProgressModal("Extracting...");
   try {
     // Like 7-Zip, never replace files that are already there without asking.
-    await withPassword(archivePath, (password) =>
-      extractArchiveFiles({ archivePath, destination, password, overwrite: false, taskId }, handleProgressUpdate)
-    );
+    await extractChecked({ archivePath, destination, overwrite: false, taskId });
     hideProgressModal();
     showRepairNotice();
     await navigateTo(destination);
@@ -1858,7 +2310,7 @@ async function runArchiveTest(archivePath: string) {
         lines.push("Warning: the block index is unreadable, so damage was checked with file fingerprints only.");
       }
     }
-    notify(lines.join("\n"));
+    notify(lines.join("\n"), true);
   } catch (err: unknown) {
     hideProgressModal();
     notify("Test failed: " + (err as Error).message);
@@ -1873,10 +2325,18 @@ function handleProgressUpdate(p: ProgressPayload) {
     repairNotice = p.currentFile;
   }
   progressFile.textContent = p.currentFile;
-  progressSpeed.textContent = `${p.speedMbPerSec.toFixed(1)} MB/s`;
   const pct = Math.min(100, Math.max(0, p.percent));
   progressBarFill.style.width = `${pct}%`;
   progressPercent.textContent = `${Math.round(pct)}%`;
+  // While the input is being scanned and checked, the text line already says
+  // how far it is; empty "0 / 0" and "0.0 MB/s" figures would only confuse.
+  if (p.phase === "scanning") {
+    progressSpeed.textContent = "";
+    progressCounts.textContent = "";
+    progressBytes.textContent = "";
+    return;
+  }
+  progressSpeed.textContent = `${p.speedMbPerSec.toFixed(1)} MB/s`;
   progressCounts.textContent = `${p.filesProcessed} / ${p.totalFiles}`;
   progressBytes.textContent = `${formatDisplayBytes(p.bytesProcessed)} / ${formatDisplayBytes(p.totalBytes)}`;
 }

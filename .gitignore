@@ -27,5 +27,14 @@ dist-ssr
 /Release/
 /src-tauri/shell-ext/target/
 /src-tauri/target/
-.claude/
+.[c]laude/
 .pnpm-home/
+
+# Local backups, notes and test kits (not source)
+*.bundle
+/old-1.0.0-files/
+/residue-backup-*/
+/update_note.md
+*.msix
+.env
+.env.*

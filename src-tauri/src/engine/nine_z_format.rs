@@ -33,6 +33,7 @@
 //! Versions 1 and 2 (archives made by earlier test builds) remain readable.
 
 use crate::engine::compress::InputFileItem;
+use crate::engine::read_ahead::ReadAhead;
 use crate::error::AppError;
 use crate::models::{
     ArchiveEntry, CompressOptions, CompressionLevel, ExtractOptions, ProgressPayload, RecoveryLevel,
@@ -46,8 +47,8 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::Channel;
 
@@ -864,6 +865,261 @@ fn worth_compressing(name: &str, sample: &[u8]) -> bool {
     }
 }
 
+/// Text and source-code files, which almost always compress well. They go
+/// into the solid stream without being opened first, which matters when
+/// opening a file is slow (antivirus scanning, network drives).
+fn is_known_text(path_str: &str) -> bool {
+    let name = Path::new(path_str)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        name.as_str(),
+        "license"
+            | "licence"
+            | "readme"
+            | "changelog"
+            | "copying"
+            | "authors"
+            | "makefile"
+            | "dockerfile"
+            | ".htaccess"
+            | ".htpasswd"
+            | ".gitignore"
+            | ".gitattributes"
+            | ".editorconfig"
+            | ".npmignore"
+            | ".prettierrc"
+            | ".eslintrc"
+            | ".babelrc"
+    ) {
+        return true;
+    }
+    matches!(
+        extension_of(path_str).as_str(),
+        "php"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "xml"
+            | "xsl"
+            | "xsd"
+            | "json"
+            | "txt"
+            | "md"
+            | "csv"
+            | "tsv"
+            | "sql"
+            | "log"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "svg"
+            | "po"
+            | "pot"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "vue"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cc"
+            | "cs"
+            | "java"
+            | "kt"
+            | "py"
+            | "rb"
+            | "go"
+            | "rs"
+            | "pl"
+            | "lua"
+            | "sh"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "tpl"
+            | "twig"
+            | "inc"
+            | "map"
+            | "rtf"
+            | "tex"
+            | "srt"
+    )
+}
+
+/// Decides, for every input, whether it goes into the solid LZMA2 stream
+/// (`true`) or is stored as it is (`false`). Files whose type is known are
+/// decided by name alone; only files of unknown type are opened and sampled,
+/// several at a time, with progress. The result depends only on the files,
+/// never on thread timing, so the archive is always the same.
+fn choose_solid(
+    items: &[InputFileItem],
+    compress: bool,
+    cancel_flag: &Arc<AtomicBool>,
+    progress: &Channel<ProgressPayload>,
+    task_id: &str,
+) -> Result<Vec<bool>, AppError> {
+    let mut choice = vec![false; items.len()];
+    if !compress {
+        return Ok(choice);
+    }
+    let mut unknown = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if item.is_dir || item.size == 0 || is_already_compressed(&item.archive_path) {
+            continue;
+        }
+        if is_known_text(&item.archive_path) {
+            choice[i] = true;
+        } else {
+            unknown.push(i);
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(choice);
+    }
+
+    const UNDECIDED: u8 = 0;
+    const STORE: u8 = 1;
+    const SOLID: u8 = 2;
+    let total = unknown.len();
+    let verdicts: Vec<AtomicU8> = (0..total).map(|_| AtomicU8::new(UNDECIDED)).collect();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let running = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let first_error: Mutex<Option<AppError>> = Mutex::new(None);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get() * 2)
+        .unwrap_or(4)
+        .clamp(1, MAX_THREADS)
+        .min(total);
+
+    let send = |checked: usize| {
+        let _ = progress.send(ProgressPayload {
+            task_id: task_id.to_string(),
+            phase: "scanning".to_string(),
+            current_file: format!("Checking files... {} / {}", checked, total),
+            files_processed: checked,
+            total_files: total,
+            bytes_processed: 0,
+            total_bytes: 0,
+            percent: 0.0,
+            speed_mb_per_sec: 0.0,
+        });
+    };
+
+    std::thread::scope(|scope| {
+        running.store(workers, Ordering::SeqCst);
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut sample = vec![0u8; SNIFF_LEN];
+                loop {
+                    if stop.load(Ordering::Relaxed) || TaskManager::is_cancelled(cancel_flag) {
+                        break;
+                    }
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= total {
+                        break;
+                    }
+                    let item = &items[unknown[k]];
+                    let len = SNIFF_LEN.min(item.size as usize);
+                    match File::open(&item.disk_path)
+                        .and_then(|mut f| read_full(&mut f, &mut sample[..len]))
+                    {
+                        Ok(n) => {
+                            let solid = worth_compressing(&item.archive_path, &sample[..n]);
+                            verdicts[k].store(if solid { SOLID } else { STORE }, Ordering::Relaxed);
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            let err = crate::engine::compress::source_error(&item.disk_path, &e);
+                            let mut slot = first_error.lock().unwrap_or_else(|p| p.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                running.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        // This thread reports progress about four times a second.
+        send(0);
+        let mut last = Instant::now();
+        while running.load(Ordering::SeqCst) > 0 {
+            std::thread::sleep(Duration::from_millis(25));
+            if last.elapsed() >= Duration::from_millis(250) {
+                last = Instant::now();
+                send(done.load(Ordering::Relaxed));
+            }
+        }
+    });
+
+    if TaskManager::is_cancelled(cancel_flag) {
+        return Err(cancelled());
+    }
+    if let Some(err) = first_error.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(err);
+    }
+    send(total);
+    for (k, &i) in unknown.iter().enumerate() {
+        choice[i] = verdicts[k].load(Ordering::Relaxed) == SOLID;
+    }
+    Ok(choice)
+}
+
+/// SHA-256 of every stored file that has the same size as another stored
+/// file; only such files can be duplicates. Other files are not read here.
+fn duplicate_candidates(
+    items: &[InputFileItem],
+    stored: &[usize],
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<std::collections::HashMap<usize, String>, AppError> {
+    let mut by_size: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for &i in stored {
+        if items[i].size > 0 {
+            *by_size.entry(items[i].size).or_default() += 1;
+        }
+    }
+    let mut fingerprints = std::collections::HashMap::new();
+    let mut chunk = vec![0u8; COPY_CHUNK];
+    for &i in stored {
+        let item = &items[i];
+        if item.size == 0 || by_size.get(&item.size).copied().unwrap_or(0) < 2 {
+            continue;
+        }
+        let mut input = File::open(&item.disk_path)
+            .map_err(|e| crate::engine::compress::source_error(&item.disk_path, &e))?;
+        let mut hasher = Sha256::new();
+        loop {
+            if TaskManager::is_cancelled(cancel_flag) {
+                return Err(cancelled());
+            }
+            let n = read_full(&mut input, &mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk[..n]);
+        }
+        fingerprints.insert(i, format!("{:x}", hasher.finalize()));
+    }
+    Ok(fingerprints)
+}
+
 fn read_full(input: &mut (impl Read + ?Sized), buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
@@ -891,23 +1147,44 @@ fn cancelled() -> AppError {
     AppError::new("Compression cancelled by user")
 }
 
+fn jobs_for(items: &[InputFileItem], order: &[usize]) -> Vec<(PathBuf, u64)> {
+    order
+        .iter()
+        .map(|&i| (items[i].disk_path.clone(), items[i].size))
+        .collect()
+}
+
+/// Gets file number `k` of `read_ahead`, which must be `item`.
+fn open_ahead(
+    read_ahead: &ReadAhead,
+    k: usize,
+    item: &InputFileItem,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<Box<dyn Read + Send>, AppError> {
+    match read_ahead.take(k) {
+        Ok(ready) => Ok(ready.into_reader()),
+        Err(_) if TaskManager::is_cancelled(cancel_flag) => Err(cancelled()),
+        Err(e) => Err(crate::engine::compress::source_error(&item.disk_path, &e)),
+    }
+}
+
 /// Copies a whole file into `sink`, hashing it. Returns (bytes, sha256).
 fn pack_file(
     item: &InputFileItem,
+    input: &mut dyn Read,
     sink: &mut dyn Write,
     chunk: &mut [u8],
     cancel_flag: &Arc<AtomicBool>,
     meter: &mut Meter,
 ) -> Result<(u64, String), AppError> {
-    let mut input = File::open(&item.disk_path)
-        .map_err(|e| crate::engine::compress::source_error(&item.disk_path, &e))?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     loop {
         if TaskManager::is_cancelled(cancel_flag) {
             return Err(cancelled());
         }
-        let n = read_full(&mut input, chunk)?;
+        let n = read_full(input, chunk)
+            .map_err(|e| crate::engine::compress::source_error(&item.disk_path, &e))?;
         if n == 0 {
             break;
         }
@@ -961,14 +1238,14 @@ fn write_nine_z(
 
     // 1. Sort the files: smart-adaptive sniffing decides between the solid
     //    stream and plain storage.
+    let goes_solid = choose_solid(items, compress, cancel_flag, progress, &options.task_id)?;
     let mut entries: Vec<NineZEntryMeta> = Vec::with_capacity(items.len());
     let mut solid: Vec<usize> = Vec::new();
     let mut stored: Vec<usize> = Vec::new();
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         if TaskManager::is_cancelled(cancel_flag) {
             return Err(cancelled());
         }
-        let index = entries.len();
         entries.push(NineZEntryMeta {
             path: item.archive_path.clone(),
             uncompressed_size: 0,
@@ -983,14 +1260,7 @@ fn write_nine_z(
         if item.is_dir {
             continue;
         }
-        let goes_solid = compress && {
-            let mut sample = vec![0u8; SNIFF_LEN.min(item.size as usize)];
-            let n = File::open(&item.disk_path)
-                .and_then(|mut f| read_full(&mut f, &mut sample))
-                .map_err(|e| crate::engine::compress::source_error(&item.disk_path, &e))?;
-            worth_compressing(&item.archive_path, &sample[..n])
-        };
-        if goes_solid {
+        if goes_solid[index] {
             solid.push(index);
         } else {
             stored.push(index);
@@ -1004,10 +1274,55 @@ fn write_nine_z(
             .then_with(|| pa.cmp(pb))
     });
 
-    // 2. Stored files go straight into the protected stream.
+    // 2. Stored files go straight into the protected stream. A file that is
+    //    byte-for-byte the same as one already stored (common in web sites
+    //    and photo folders) points to that copy instead of being stored
+    //    again. Every reader seeks to each stored entry's own offset, so
+    //    archives made this way open in every 9-zip that reads version 3.
+    let fingerprints = duplicate_candidates(items, &stored, cancel_flag)?;
+    // The files that will really be copied (not duplicates), opened ahead.
+    let mut seen = std::collections::HashSet::new();
+    let to_copy: Vec<usize> = stored
+        .iter()
+        .copied()
+        .filter(|i| fingerprints.get(i).is_none_or(|sha| seen.insert(sha)))
+        .collect();
+    let ahead_index: std::collections::HashMap<usize, usize> =
+        to_copy.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+    let read_ahead = ReadAhead::new(jobs_for(items, &to_copy), cancel_flag);
+    let mut written: std::collections::HashMap<String, (u64, u64)> =
+        std::collections::HashMap::new();
     for &i in &stored {
+        if let Some(sha) = fingerprints.get(&i)
+            && let Some(&(offset, size)) = written.get(sha)
+        {
+            let entry = &mut entries[i];
+            entry.offset = offset;
+            entry.uncompressed_size = size;
+            entry.compressed_size = size;
+            entry.sha256 = sha.clone();
+            meter.add_bytes(size, &items[i].archive_path);
+            meter.file_done(&items[i].archive_path);
+            continue;
+        }
         let offset = writer.position();
-        let (size, sha) = pack_file(&items[i], &mut writer, &mut chunk, cancel_flag, &mut meter)?;
+        let mut input = match ahead_index.get(&i) {
+            Some(&k) => open_ahead(&read_ahead, k, &items[i], cancel_flag)?,
+            // Only if a file changed while the archive was being made.
+            None => Box::new(
+                File::open(&items[i].disk_path)
+                    .map_err(|e| crate::engine::compress::source_error(&items[i].disk_path, &e))?,
+            ),
+        };
+        let (size, sha) = pack_file(
+            &items[i],
+            &mut input,
+            &mut writer,
+            &mut chunk,
+            cancel_flag,
+            &mut meter,
+        )?;
+        written.entry(sha.clone()).or_insert((offset, size));
         let entry = &mut entries[i];
         entry.offset = offset;
         entry.uncompressed_size = size;
@@ -1015,10 +1330,13 @@ fn write_nine_z(
         entry.sha256 = sha;
         meter.file_done(&items[i].archive_path);
     }
+    drop(read_ahead);
 
     // 3. Compressible files go into solid LZMA2 blocks.
     let threads = options.threads.clamp(1, MAX_THREADS) as u32;
     let mut blocks = Vec::new();
+    let read_ahead = ReadAhead::new(jobs_for(items, &solid), cancel_flag);
+    let mut next_ahead = 0usize;
     let mut rest = &solid[..];
     while !rest.is_empty() {
         // Take files until the block is full (a big file gets a block alone).
@@ -1051,8 +1369,16 @@ fn write_nine_z(
                 .set_cancellation(Arc::clone(cancel_flag))
                 .map_err(encoder_err)?;
             for &i in members {
-                let (size, sha) =
-                    pack_file(&items[i], &mut encoder, &mut chunk, cancel_flag, &mut meter)?;
+                let mut input = open_ahead(&read_ahead, next_ahead, &items[i], cancel_flag)?;
+                next_ahead += 1;
+                let (size, sha) = pack_file(
+                    &items[i],
+                    &mut input,
+                    &mut encoder,
+                    &mut chunk,
+                    cancel_flag,
+                    &mut meter,
+                )?;
                 packed_entries.push((i, unpacked, size, sha));
                 unpacked += size;
                 meter.file_done(&items[i].archive_path);
@@ -1061,8 +1387,16 @@ fn write_nine_z(
         } else {
             let mut encoder = lzma_rust2::Lzma2Writer::new(&mut writer, lzma);
             for &i in members {
-                let (size, sha) =
-                    pack_file(&items[i], &mut encoder, &mut chunk, cancel_flag, &mut meter)?;
+                let mut input = open_ahead(&read_ahead, next_ahead, &items[i], cancel_flag)?;
+                next_ahead += 1;
+                let (size, sha) = pack_file(
+                    &items[i],
+                    &mut input,
+                    &mut encoder,
+                    &mut chunk,
+                    cancel_flag,
+                    &mut meter,
+                )?;
                 packed_entries.push((i, unpacked, size, sha));
                 unpacked += size;
                 meter.file_done(&items[i].archive_path);
@@ -1725,6 +2059,34 @@ mod tests {
         Arc::new(AtomicBool::new(false))
     }
 
+    /// Cross-version check: tests and extracts `NINEZ_READ` (for example an
+    /// archive made by an older 9-zip) into `NINEZ_READ_OUT`. Run with
+    /// `cargo test -- --ignored read_sample`.
+    #[test]
+    #[ignore]
+    fn read_sample() {
+        let (Ok(archive), Ok(out)) = (std::env::var("NINEZ_READ"), std::env::var("NINEZ_READ_OUT"))
+        else {
+            return;
+        };
+        let health = test_nine_z(Path::new(&archive), "t", &no_cancel(), &channel()).expect("test");
+        println!(
+            "TEST OK version={} checked={} repaired={}",
+            health.format_version, health.blocks_checked, health.blocks_repaired
+        );
+        let options = ExtractOptions {
+            archive_path: archive.clone(),
+            destination: out.clone(),
+            password: None,
+            overwrite: true,
+            task_id: "t".to_string(),
+            entries: None,
+            allow_large: false,
+        };
+        extract_nine_z(&options, Path::new(&out), &no_cancel(), &channel()).expect("extract");
+        println!("EXTRACT OK");
+    }
+
     /// Deterministic incompressible bytes.
     fn noise(len: usize, mut seed: u64) -> Vec<u8> {
         (0..len)
@@ -1748,6 +2110,7 @@ mod tests {
             task_id: "t".to_string(),
             recovery,
             encrypt_names: true,
+            advanced: Default::default(),
         };
         let (items, total) = scan_inputs(&options.input_paths).expect("scan");
         compress_nine_z(&items, total, &options, &no_cancel(), &channel()).expect("compress");
@@ -1797,6 +2160,7 @@ mod tests {
             overwrite: true,
             task_id: "t".to_string(),
             entries: None,
+            allow_large: false,
         };
         extract_nine_z(&options, dest, &no_cancel(), &channel())
     }
@@ -1893,6 +2257,154 @@ mod tests {
             fs::read_to_string(dest.join("src").join("big.txt")).expect("read"),
             text
         );
+    }
+
+    #[test]
+    fn classifies_files_by_name() {
+        for name in [
+            "a/index.php",
+            "style.CSS",
+            "app.min.js",
+            "data.json",
+            "readme",
+            "LICENSE",
+            "site/.htaccess",
+            "icon.svg",
+            "lang.po",
+        ] {
+            assert!(is_known_text(name), "{name} should be known text");
+            assert!(!is_already_compressed(name), "{name} is not compressed");
+        }
+        for name in [
+            "photo.JPG",
+            "clip.mp4",
+            "pack.zip",
+            "a.9z",
+            "doc.pdf",
+            "font.woff2.zip",
+        ] {
+            assert!(is_already_compressed(name), "{name} is already compressed");
+            assert!(!is_known_text(name), "{name} is not text");
+        }
+        for name in ["data.bin", "lang.mo", "font.woff2", "noextension", "x.dat"] {
+            assert!(!is_known_text(name), "{name} must be sampled");
+            assert!(!is_already_compressed(name), "{name} must be sampled");
+        }
+    }
+
+    #[test]
+    fn mixed_folder_round_trip_with_parallel_check() {
+        let tmp = TempDir::new("mixed");
+        let src = tmp.0.join("src");
+        fs::create_dir_all(src.join("wp-content")).expect("mkdir");
+        let mut names = Vec::new();
+        // Many unknown-type files, so several checking threads share the work.
+        for i in 0..60u64 {
+            let (name, bytes) = if i % 2 == 0 {
+                (format!("wp-content/random{i}.xyz"), noise(20_000, i + 1))
+            } else {
+                (
+                    format!("wp-content/text{i}.dat"),
+                    format!("compressible line {i}\n")
+                        .repeat(2_000)
+                        .into_bytes(),
+                )
+            };
+            fs::write(src.join(&name), bytes).expect("write");
+            names.push(name);
+        }
+        for (name, bytes) in [
+            (
+                "index.php",
+                "<?php echo 'hello'; ?>\n".repeat(500).into_bytes(),
+            ),
+            (
+                "style.css",
+                "body { margin: 0; }\n".repeat(500).into_bytes(),
+            ),
+            ("picture.jpg", noise(50_000, 99)),
+            ("blank.xyz", Vec::new()),
+        ] {
+            fs::write(src.join(name), bytes).expect("write");
+            names.push(name.to_string());
+        }
+
+        let first = tmp.0.join("first.9z");
+        let second = tmp.0.join("second.9z");
+        pack(&src, &first, RecoveryLevel::Normal, 1);
+        pack(&src, &second, RecoveryLevel::Normal, 1);
+        assert!(
+            fs::read(&first).expect("read") == fs::read(&second).expect("read"),
+            "the same folder must always give the same archive"
+        );
+
+        let manifest = read_manifest_nine_z(&first).expect("manifest");
+        let method = |name: &str| {
+            manifest
+                .entries
+                .iter()
+                .find(|e| e.path.ends_with(name))
+                .map(|e| e.method.clone())
+                .expect("entry")
+        };
+        assert_eq!(method("random0.xyz"), "store", "random data is stored");
+        assert_eq!(
+            method("text1.dat"),
+            "solid",
+            "text of unknown type is compressed"
+        );
+        assert_eq!(method("index.php"), "solid");
+        assert_eq!(method("style.css"), "solid");
+        assert_eq!(method("picture.jpg"), "store");
+        assert_eq!(method("blank.xyz"), "store");
+
+        let dest = tmp.0.join("out");
+        let health = extract_to(&first, &dest).expect("extract");
+        for name in &names {
+            assert!(
+                fs::read(src.join(name)).expect("read source")
+                    == fs::read(dest.join("src").join(name)).expect("read extracted"),
+                "{name} differs after extraction"
+            );
+        }
+        assert_eq!(health.files_verified, names.len());
+    }
+
+    #[test]
+    fn cancel_stops_the_check() {
+        let tmp = TempDir::new("cancelcheck");
+        let src = tmp.0.join("src");
+        fs::create_dir_all(&src).expect("mkdir");
+        for i in 0..20u64 {
+            fs::write(src.join(format!("f{i}.xyz")), noise(1_000, i + 1)).expect("write");
+        }
+        let (items, _) = scan_inputs(&[src.to_string_lossy().to_string()]).expect("scan");
+        let cancel = Arc::new(AtomicBool::new(true));
+        let err = choose_solid(&items, true, &cancel, &channel(), "t").expect_err("cancelled");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+    }
+
+    #[test]
+    fn cancel_stops_the_scan() {
+        let tmp = TempDir::new("cancelscan");
+        let src = tmp.0.join("src");
+        fs::create_dir_all(&src).expect("mkdir");
+        for i in 0..200 {
+            fs::write(src.join(format!("f{i}.txt")), b"x").expect("write");
+        }
+        let paths = [src.to_string_lossy().to_string()];
+        let err = crate::engine::compress::scan_inputs_with(&paths, &mut |_, _| false)
+            .expect_err("cancelled");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        // Without cancelling, everything is found.
+        let mut ticks = 0;
+        let (items, _) = crate::engine::compress::scan_inputs_with(&paths, &mut |_, _| {
+            ticks += 1;
+            true
+        })
+        .expect("scan");
+        assert_eq!(items.iter().filter(|i| !i.is_dir).count(), 200);
+        assert!(ticks >= 1, "progress is reported at once");
     }
 
     #[test]
@@ -2067,6 +2579,7 @@ mod tests {
             overwrite: false,
             task_id: "t".to_string(),
             entries: None,
+            allow_large: false,
         };
         extract_nine_z(&options, &dest, &no_cancel(), &channel()).expect("extract");
         assert_eq!(

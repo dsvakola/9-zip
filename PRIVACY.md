@@ -1,6 +1,6 @@
 # 9-zip Privacy Policy
 
-Last updated: 29 October 2026
+Last updated: 5 December 2026
 
 This policy covers 9-zip (listed in the Microsoft Store as "9-zip Archiver"), published by Vidyasagar Academy and developed by Prof. Dattaraj S. Vidyasagar and Prof. Yash D. Vidyasagar.
 
@@ -10,7 +10,7 @@ Nothing. 9-zip does not collect, store, share or transmit any personal informati
 
 ## Your files
 
-9-zip reads and writes only the files and folders you choose when you create, open, test or extract archives. Those files stay on your computer.
+9-zip reads and writes only the files and folders you choose when you create, open, test or extract archives. Those files stay on your computer. The 7-Zip engine included in the Windows version (7z.dll) also works only on your computer and connects to nothing.
 
 9-zip keeps one small settings file on your computer, holding your favorite folders. It is removed when you uninstall the app.
 

@@ -26,12 +26,26 @@ pub fn extract_archive(
         )));
     }
 
-    let detected_format = CompressionFormat::from_path(&options.archive_path).ok_or_else(|| {
-        AppError::new(format!(
-            "Unsupported archive format: {}",
-            options.archive_path
-        ))
-    })?;
+    let engine = crate::engine::format_router::choose(archive_path)?;
+
+    // Zip-bomb guard for the built-in formats whose list is quick to read
+    // (the 7-Zip engine checks its own formats while it extracts).
+    if let crate::engine::format_router::Engine::Native(
+        CompressionFormat::NineZ | CompressionFormat::Zip | CompressionFormat::SevenZ,
+    ) = engine
+        && !options.allow_large
+        && let Ok(entries) = crate::engine::list::list_archive_contents(
+            &options.archive_path,
+            options.password.clone(),
+        )
+    {
+        let declared: u64 = entries
+            .iter()
+            .filter(|e| !e.is_dir && options.wants(&e.path))
+            .map(|e| e.size)
+            .sum();
+        check_unpack_size(declared, volume_set_size(archive_path), false)?;
+    }
 
     let task_id = &options.task_id;
     let _ = progress.send(ProgressPayload {
@@ -45,6 +59,20 @@ pub fn extract_archive(
         percent: 0.0,
         speed_mb_per_sec: 0.0,
     });
+
+    let detected_format = match engine {
+        crate::engine::format_router::Engine::Native(format) => format,
+        #[cfg(windows)]
+        crate::engine::format_router::Engine::Bridge => {
+            crate::engine::sevenzip_bridge::extract(&options, &dest_dir, &cancel_flag, progress)?;
+            send_done(&options, progress);
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        crate::engine::format_router::Engine::Bridge => {
+            return Err(AppError::new("Unsupported archive format"));
+        }
+    };
 
     match detected_format {
         CompressionFormat::NineZ => {
@@ -67,6 +95,11 @@ pub fn extract_archive(
         }
     }
 
+    send_done(&options, progress);
+    Ok(())
+}
+
+fn send_done(options: &ExtractOptions, progress: &Channel<ProgressPayload>) {
     let _ = progress.send(ProgressPayload {
         task_id: options.task_id.clone(),
         phase: "done".to_string(),
@@ -78,8 +111,6 @@ pub fn extract_archive(
         percent: 100.0,
         speed_mb_per_sec: 0.0,
     });
-
-    Ok(())
 }
 
 /// Opens the decompressed TAR stream of a TAR-based format.
@@ -99,7 +130,10 @@ pub(crate) fn open_tar_stream<'a>(
         ),
         CompressionFormat::Lz4 => Box::new(lz4_flex::frame::FrameDecoder::new(source)),
         CompressionFormat::Brotli => Box::new(brotli::Decompressor::new(source, 4096)),
-        CompressionFormat::NineZ | CompressionFormat::Zip | CompressionFormat::SevenZ => {
+        CompressionFormat::NineZ
+        | CompressionFormat::Zip
+        | CompressionFormat::SevenZ
+        | CompressionFormat::Wim => {
             return Err(AppError::new("Not a TAR-based archive format"));
         }
     })
@@ -119,7 +153,7 @@ pub(crate) fn safe_join(base: &Path, rel: &str) -> Result<PathBuf, AppError> {
     let mut target = base.to_path_buf();
     for part in Path::new(&clean_rel).components() {
         match part {
-            Component::Normal(p) => target.push(p),
+            Component::Normal(p) => target.push(safe_component(&p.to_string_lossy())),
             Component::CurDir => {}
             _ => {
                 return Err(AppError::new(format!(
@@ -132,12 +166,127 @@ pub(crate) fn safe_join(base: &Path, rel: &str) -> Result<PathBuf, AppError> {
     Ok(target)
 }
 
+/// Makes one file or folder name safe to create on Windows: characters
+/// Windows does not allow become "_", trailing dots and spaces are removed,
+/// and device names (CON, NUL, COM1, ...) get a "_" in front, as 7-Zip does.
+/// Other systems keep the name as it is.
+pub(crate) fn safe_component(name: &str) -> String {
+    if !cfg!(windows) {
+        return name.to_string();
+    }
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while out.ends_with('.') || out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        return "_".to_string();
+    }
+    let stem = out
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && stem.as_bytes()[3].is_ascii_digit()
+        && stem.as_bytes()[3] != b'0');
+    if reserved {
+        out.insert(0, '_');
+    }
+    out
+}
+
 /// True for names such as "C:/Windows/file.txt". Windows sees these as
 /// absolute paths; Linux would not, so they are checked by hand, and an
 /// archive is treated the same on both systems.
 pub(crate) fn starts_with_drive_letter(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Archives may unpack to this much without a question, whatever their size.
+pub(crate) const BOMB_MIN_BYTES: u64 = 1 << 30;
+/// Above `BOMB_MIN_BYTES`, an archive that grows more than this many times
+/// its own size needs the user's OK ("zip bomb" guard).
+pub(crate) const BOMB_RATIO: u64 = 100;
+
+/// The most an archive may unpack to without asking: 1 GB, or 100 times
+/// its own size, or what it declares, whichever is largest.
+pub(crate) fn unpack_budget(declared: u64, packed: u64, min: u64) -> u64 {
+    min.max(packed.saturating_mul(BOMB_RATIO)).max(declared)
+}
+
+/// Refuses (with the code "large_unpack", so the window can ask) an archive
+/// whose files add up to more than 1 GB and more than 100 times its size.
+pub(crate) fn check_unpack_size(declared: u64, packed: u64, allow: bool) -> Result<(), AppError> {
+    if !allow && declared > unpack_budget(0, packed, BOMB_MIN_BYTES) {
+        return Err(AppError::large_unpack(declared, packed));
+    }
+    Ok(())
+}
+
+/// The size of an archive on disk, with all its parts when it is split
+/// ("name.7z.001", "name.part1.rar", "name.zip" + "name.z01").
+pub(crate) fn volume_set_size(archive: &Path) -> u64 {
+    let own = fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
+    let (Some(folder), Some(name)) = (archive.parent(), archive.file_name()) else {
+        return own;
+    };
+    let name = name.to_string_lossy().to_lowercase();
+    // The part of the name all parts share, and a test for the other parts.
+    let same_set: Box<dyn Fn(&str) -> bool> = if let Some((base, num)) = name.rsplit_once('.')
+        && num.len() >= 3
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        let base = format!("{base}.");
+        Box::new(move |n: &str| {
+            n.strip_prefix(&base)
+                .is_some_and(|rest| rest.len() >= 3 && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+    } else if let Some(pos) = name.rfind(".part")
+        && name.ends_with(".rar")
+    {
+        let base = name[..pos + 5].to_string();
+        Box::new(move |n: &str| {
+            n.strip_prefix(&base)
+                .and_then(|r| r.strip_suffix(".rar"))
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        })
+    } else if let Some(base) = name.strip_suffix(".zip") {
+        let base = format!("{base}.z");
+        Box::new(move |n: &str| {
+            n.strip_prefix(&base)
+                .is_some_and(|d| d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit()))
+        })
+    } else {
+        return own;
+    };
+    let others: u64 = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            n != name && same_set(&n)
+        })
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum();
+    own + others
 }
 
 /// Writes one extracted file to "<name>.9z-part" first and renames it into
@@ -405,5 +554,101 @@ fn extract_tar<R: Read>(
         }
     }
 
+    read_to_end_checked(archive.into_inner()).map_err(|_| {
+        AppError::new(
+            "The archive is damaged: its checksum does not match. Some extracted files may be \
+             wrong. Extract again from an intact copy of the archive.",
+        )
+    })?;
     Ok(())
+}
+
+/// Reads what is left of a decompressed stream after the TAR end marker.
+/// The compressed formats (xz, gzip, zstd, ...) check their checksum only at
+/// the very end, so stopping early would let damaged data pass unnoticed.
+pub(crate) fn read_to_end_checked(mut rest: impl Read) -> std::io::Result<u64> {
+    std::io::copy(&mut rest, &mut std::io::sink())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsafe_paths_are_refused() {
+        let base = Path::new("dest");
+        for bad in [
+            "../x",
+            "a/../../x",
+            "/etc/passwd",
+            "C:/Windows/x",
+            "c:x",
+            "\\\\server\\share\\x",
+        ] {
+            assert!(safe_join(base, bad).is_err(), "{bad} was allowed");
+        }
+        assert_eq!(
+            safe_join(base, "a/./b.txt").expect("ok"),
+            base.join("a").join("b.txt")
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn reserved_names_and_bad_characters() {
+        for (name, safe) in [
+            ("CON", "_CON"),
+            ("con.txt", "_con.txt"),
+            ("NUL.tar.gz", "_NUL.tar.gz"),
+            ("Aux", "_Aux"),
+            ("COM9.log", "_COM9.log"),
+            ("LPT1", "_LPT1"),
+            ("CONOUT$", "_CONOUT$"),
+            ("COM0", "COM0"),
+            ("CONSOLE.txt", "CONSOLE.txt"),
+            ("name. . ", "name"),
+            ("...", "_"),
+            ("a<b>c:d\"e|f?g*h", "a_b_c_d_e_f_g_h"),
+            ("tab\there", "tab_here"),
+        ] {
+            assert_eq!(safe_component(name), safe, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn zip_bomb_limits() {
+        // Small archives may always unpack to 1 GB.
+        assert!(check_unpack_size(BOMB_MIN_BYTES, 1, false).is_ok());
+        // Above 1 GB, up to 100 times the archive's size is fine.
+        assert!(check_unpack_size(2 * BOMB_MIN_BYTES, BOMB_MIN_BYTES / 10, false).is_ok());
+        let err = check_unpack_size(BOMB_MIN_BYTES + 1, 1000, false).expect_err("bomb");
+        assert_eq!(err.code, Some("large_unpack"));
+        // The user's OK lets it through.
+        assert!(check_unpack_size(u64::MAX, 1, true).is_ok());
+        assert_eq!(unpack_budget(0, 10, 1 << 20), 1 << 20);
+        assert_eq!(unpack_budget(5 << 30, 10, 1 << 20), 5 << 30);
+        assert_eq!(unpack_budget(0, 1 << 30, 1 << 20), 100 << 30);
+    }
+
+    #[test]
+    fn split_archives_count_all_their_parts() {
+        let dir = std::env::temp_dir().join(format!("nine_z_volumes_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let write = |n: &str, len: usize| fs::write(dir.join(n), vec![0u8; len]).expect("write");
+        write("a.7z.001", 100);
+        write("a.7z.002", 100);
+        write("a.7z.003", 50);
+        write("b.part1.rar", 70);
+        write("b.part2.rar", 30);
+        write("c.zip", 40);
+        write("c.z01", 60);
+        write("other.7z.001", 999);
+        write("plain.iso", 10);
+        assert_eq!(volume_set_size(&dir.join("a.7z.001")), 250);
+        assert_eq!(volume_set_size(&dir.join("b.part1.rar")), 100);
+        assert_eq!(volume_set_size(&dir.join("c.zip")), 100);
+        assert_eq!(volume_set_size(&dir.join("plain.iso")), 10);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

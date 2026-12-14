@@ -10,7 +10,23 @@ export type CompressionFormat =
   | "xz"
   | "zstd"
   | "lz4"
-  | "brotli";
+  | "brotli"
+  | "wim";
+
+export type UpdateMode = "addReplace" | "update" | "freshen" | "synchronize";
+
+/** A change inside an existing 7z, ZIP, TAR or WIM archive. */
+export type ArchiveChange =
+  | { kind: "delete"; paths: string[] }
+  | { kind: "rename"; from: string; to: string }
+  | { kind: "add"; paths: string[]; folder: string; mode: UpdateMode };
+
+export interface ModifyOptions {
+  archivePath: string;
+  password?: string;
+  taskId: string;
+  change: ArchiveChange;
+}
 
 export type CompressionLevel =
   | "store"
@@ -34,6 +50,17 @@ export interface CompressOptions {
   recovery?: RecoveryLevel;
   /** 7z with a password: also hide the file names. */
   encryptNames?: boolean;
+  /** 7-Zip options (7z, ZIP, TAR, WIM with the 7-Zip engine). */
+  method?: string;
+  dictionary?: string;
+  wordSize?: number;
+  solid?: string;
+  /** Split into parts of this many bytes. */
+  volumeSize?: number;
+  /** Self-extracting .exe (7z). */
+  sfx?: boolean;
+  /** How an existing archive is changed. */
+  updateMode?: UpdateMode;
 }
 
 export interface ExtractOptions {
@@ -44,6 +71,8 @@ export interface ExtractOptions {
   taskId: string;
   /** Archive paths to extract; a folder brings everything inside it. */
   entries?: string[];
+  /** True after the user agreed to unpack a very large archive. */
+  allowLarge?: boolean;
 }
 
 export interface ProgressPayload {
@@ -220,6 +249,18 @@ export async function extractArchiveFiles(
     options,
     onProgress: channel,
   });
+}
+
+/** Deletes, renames or adds files inside an archive; the old archive goes to the Recycle Bin. */
+export async function modifyArchive(
+  options: ModifyOptions,
+  onProgress?: (p: ProgressPayload) => void
+): Promise<void> {
+  const channel = new Channel<ProgressPayload>();
+  if (onProgress) {
+    channel.onmessage = onProgress;
+  }
+  return await invoke<void>("modify_archive", { options, onProgress: channel });
 }
 
 export async function calculateHashes(
@@ -418,6 +459,26 @@ export interface ArchiveInfo {
 
 export async function archiveProperties(path: string, password?: string): Promise<ArchiveInfo> {
   return await invoke<ArchiveInfo>("archive_properties", { path, password });
+}
+
+export interface EngineInfo {
+  /** True when the 7-Zip engine (7z.dll) is next to 9-zip.exe and works. */
+  sevenZip: boolean;
+  dllPath?: string | null;
+  /** Every extension 9-zip can read (lower case, no dot). */
+  extensions: string[];
+  /** Extensions that open inside 9-zip on a double-click. */
+  openExtensions: string[];
+  formats: string[];
+}
+
+export async function getEngineInfo(): Promise<EngineInfo> {
+  return await invoke<EngineInfo>("get_engine_info");
+}
+
+/** The archive type found from the file's contents, or null. */
+export async function detectArchive(path: string): Promise<string | null> {
+  return await invoke<string | null>("detect_archive", { path });
 }
 
 /** The folder of the shortcut that started 9-zip, if any. */

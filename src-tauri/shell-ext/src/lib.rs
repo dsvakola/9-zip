@@ -32,8 +32,60 @@ pub const CLSID_NINEZIP_MENU: GUID = GUID::from_u128(0xbc129e3b_1070_4766_9e57_2
 
 static MODULE: AtomicIsize = AtomicIsize::new(0);
 
-const ARCHIVE_EXTENSIONS: [&str; 12] = [
-    ".9z", ".7z", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".lz4", ".br", ".tbz2",
+/// Archive types that get Extract and Test. Kept equal to
+/// `OPEN_WITH_EXTENSIONS` in the app (checked by a test there), plus .9z.
+const ARCHIVE_EXTENSIONS: [&str; 51] = [
+    ".9z",
+    ".001",
+    ".7z",
+    ".apfs",
+    ".apm",
+    ".arj",
+    ".br",
+    ".bz2",
+    ".bzip2",
+    ".cab",
+    ".cpio",
+    ".cramfs",
+    ".deb",
+    ".dmg",
+    ".esd",
+    ".fat",
+    ".gz",
+    ".gzip",
+    ".hfs",
+    ".iso",
+    ".lha",
+    ".lz4",
+    ".lzh",
+    ".lzma",
+    ".msi",
+    ".ntfs",
+    ".qcow2",
+    ".rar",
+    ".rpm",
+    ".squashfs",
+    ".swm",
+    ".tar",
+    ".taz",
+    ".tbz",
+    ".tbz2",
+    ".tgz",
+    ".tpz",
+    ".txz",
+    ".tzst",
+    ".udf",
+    ".vdi",
+    ".vhd",
+    ".vhdx",
+    ".vmdk",
+    ".wim",
+    ".xar",
+    ".xz",
+    ".z",
+    ".zip",
+    ".zipx",
+    ".zst",
 ];
 
 fn is_archive(path: &str) -> bool {
@@ -41,33 +93,48 @@ fn is_archive(path: &str) -> bool {
     ARCHIVE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
+/// Desktop and Internet shortcuts.
+fn is_shortcut(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    lower.ends_with(".lnk") || lower.ends_with(".url")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Root,
+    Open,
     AddDialog,
     Add9z,
     AddZip,
+    Add7z,
+    Hash,
     ExtractHere,
     ExtractTo,
     Test,
 }
 
-const SUBCOMMANDS: [Kind; 6] = [
+const SUBCOMMANDS: [Kind; 9] = [
+    Kind::Open,
     Kind::AddDialog,
     Kind::Add9z,
     Kind::AddZip,
+    Kind::Add7z,
     Kind::ExtractHere,
     Kind::ExtractTo,
     Kind::Test,
+    Kind::Hash,
 ];
 
 impl Kind {
     fn action(self) -> &'static str {
         match self {
             Kind::Root => "",
+            Kind::Open => "open",
             Kind::AddDialog => "add",
             Kind::Add9z => "quick_9z",
             Kind::AddZip => "quick_zip",
+            Kind::Add7z => "quick_7z",
+            Kind::Hash => "hash",
             Kind::ExtractHere => "extract_here",
             Kind::ExtractTo => "extract_to",
             Kind::Test => "test",
@@ -101,6 +168,11 @@ fn extract_folder_name(path: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
+    // "big.7z.001" -> "big": the first part names the whole set.
+    let name = match name.to_lowercase().strip_suffix(".001") {
+        Some(rest) if rest.contains('.') => name[..rest.len()].to_string(),
+        _ => name,
+    };
     let lower = name.to_lowercase();
     for ext in [
         ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4", ".tar.br",
@@ -119,11 +191,15 @@ fn extract_folder_name(path: &str) -> String {
 pub fn title_for(kind: Kind, paths: &[String]) -> String {
     match kind {
         Kind::Root => "9-zip".to_string(),
+        Kind::Open => "Open archive".to_string(),
         Kind::AddDialog => "Add to archive...".to_string(),
         Kind::Add9z if !paths.is_empty() => format!("Add to \"{}.9z\"", archive_base_name(paths)),
         Kind::AddZip if !paths.is_empty() => format!("Add to \"{}.zip\"", archive_base_name(paths)),
         Kind::Add9z => "Add to .9z archive".to_string(),
         Kind::AddZip => "Add to .zip archive".to_string(),
+        Kind::Add7z if !paths.is_empty() => format!("Add to \"{}.7z\"", archive_base_name(paths)),
+        Kind::Add7z => "Add to .7z archive".to_string(),
+        Kind::Hash => "CRC SHA Checksum".to_string(),
         Kind::ExtractHere => "Extract here".to_string(),
         Kind::ExtractTo if paths.len() == 1 => {
             format!("Extract to \"{}\\\"", extract_folder_name(&paths[0]))
@@ -135,6 +211,16 @@ pub fn title_for(kind: Kind, paths: &[String]) -> String {
 
 /// Whether a command shows for this selection.
 pub fn visible_for(kind: Kind, paths: &[String]) -> bool {
+    if kind == Kind::Hash {
+        // One file at a time, as in the installer version.
+        return paths.len() == 1 && !Path::new(&paths[0]).is_dir();
+    }
+    if kind == Kind::Open {
+        // Any one file: 9-zip finds the archive by its contents (installers,
+        // files with a wrong or missing extension), as 7-Zip does.
+        // Never on folders or on shortcuts (.lnk, .url), which are not archives.
+        return paths.len() == 1 && !Path::new(&paths[0]).is_dir() && !is_shortcut(&paths[0]);
+    }
     !paths.is_empty() && (!kind.needs_archives() || paths.iter().all(|p| is_archive(p)))
 }
 
@@ -377,6 +463,36 @@ mod tests {
     }
 
     #[test]
+    fn same_add_and_checksum_items_as_the_installer() {
+        let one_file = paths(&["C:\\Work\\report.docx"]);
+        assert_eq!(title_for(Kind::Add7z, &one_file), "Add to \"report.7z\"");
+        assert_eq!(Kind::Add7z.action(), "quick_7z");
+        assert!(visible_for(Kind::Hash, &one_file));
+        assert!(!visible_for(
+            Kind::Hash,
+            &paths(&["C:\\a.txt", "C:\\b.txt"])
+        ));
+        assert!(!visible_for(Kind::Hash, &paths(&["C:\\Windows"])));
+    }
+
+    #[test]
+    fn open_archive_never_on_shortcuts() {
+        assert!(visible_for(Kind::Open, &paths(&["C:\\setup.exe"])));
+        assert!(!visible_for(
+            Kind::Open,
+            &paths(&["C:\\Users\\a\\Desktop\\Notepad.lnk"])
+        ));
+        assert!(!visible_for(
+            Kind::Open,
+            &paths(&["C:\\Users\\a\\Desktop\\Site.URL"])
+        ));
+        assert!(visible_for(
+            Kind::AddZip,
+            &paths(&["C:\\Users\\a\\Desktop\\Notepad.lnk"])
+        ));
+    }
+
+    #[test]
     fn extract_and_test_only_for_archives() {
         let file = paths(&["C:\\notes.txt"]);
         let archive = paths(&["C:\\data.9z"]);
@@ -387,6 +503,20 @@ mod tests {
         assert!(!visible_for(
             Kind::Test,
             &paths(&["C:\\data.9z", "C:\\notes.txt"])
+        ));
+        for name in [
+            "C:\\disk.iso",
+            "C:\\setup.msi",
+            "C:\\old.rar",
+            "C:\\big.7z.001",
+        ] {
+            assert!(visible_for(Kind::ExtractHere, &paths(&[name])), "{name}");
+        }
+        // Open: one file of any kind (an installer .exe is found by content).
+        assert!(visible_for(Kind::Open, &paths(&["C:\\setup.exe"])));
+        assert!(!visible_for(
+            Kind::Open,
+            &paths(&["C:\\a.zip", "C:\\b.zip"])
         ));
     }
 
@@ -404,11 +534,11 @@ mod tests {
             CoTaskMemFree(Some(title.0 as *const c_void));
 
             let list = root.EnumSubCommands().expect("enum");
-            let mut commands: [Option<IExplorerCommand>; 7] = Default::default();
+            let mut commands: [Option<IExplorerCommand>; 10] = Default::default();
             let mut fetched = 0u32;
             let hr = list.Next(&mut commands, Some(&mut fetched));
-            assert_eq!(hr, S_FALSE, "asked for 7, there are 6");
-            assert_eq!(fetched, 6);
+            assert_eq!(hr, S_FALSE, "asked for 10, there are 9");
+            assert_eq!(fetched, 9);
 
             let mut other: *mut c_void = std::ptr::null_mut();
             assert_eq!(

@@ -47,6 +47,78 @@ pub async fn compress_files(
     .map_err(|e| AppError::new(format!("Task execution failed: {}", e)))?
 }
 
+/// Deletes, renames or adds files inside a 7z, ZIP, TAR or WIM archive (as
+/// in 7-Zip's file manager). The old archive goes to the Recycle Bin.
+#[tauri::command]
+pub async fn modify_archive(
+    options: crate::models::ModifyOptions,
+    on_progress: Channel<ProgressPayload>,
+    task_manager: State<'_, TaskManager>,
+) -> Result<(), AppError> {
+    let task_id = options.task_id.clone();
+    let cancel_flag = task_manager.register(&task_id);
+    let tm = Arc::new(task_manager.inner().clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = modify_now(&options, &cancel_flag, &on_progress);
+        tm.unregister(&options.task_id);
+        res
+    })
+    .await
+    .map_err(|e| AppError::new(format!("Task execution failed: {}", e)))?
+}
+
+#[cfg(windows)]
+fn modify_now(
+    options: &crate::models::ModifyOptions,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
+    progress: &Channel<ProgressPayload>,
+) -> Result<(), AppError> {
+    use crate::models::{ArchiveChange, CompressOptions, CompressionLevel};
+    let archive = std::path::Path::new(&options.archive_path);
+    let (items, settings) = match &options.change {
+        ArchiveChange::Add { paths, .. } => {
+            let (items, _) =
+                compress::scan_inputs_with(paths, &mut |_, _| !TaskManager::is_cancelled(cancel))?;
+            let settings = CompressOptions {
+                input_paths: paths.clone(),
+                output_path: options.archive_path.clone(),
+                format: crate::models::CompressionFormat::SevenZ,
+                level: CompressionLevel::Normal,
+                password: options.password.clone(),
+                threads: std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(2),
+                task_id: options.task_id.clone(),
+                recovery: Default::default(),
+                encrypt_names: false,
+                advanced: Default::default(),
+            };
+            (items, Some(settings))
+        }
+        _ => (Vec::new(), None),
+    };
+    crate::engine::sevenzip_bridge::writer::modify(
+        archive,
+        options.password.as_deref(),
+        &options.change,
+        settings.as_ref().map(|s| (s, items.as_slice())),
+        &options.task_id,
+        cancel,
+        progress,
+    )
+}
+
+#[cfg(not(windows))]
+fn modify_now(
+    _options: &crate::models::ModifyOptions,
+    _cancel: &Arc<std::sync::atomic::AtomicBool>,
+    _progress: &Channel<ProgressPayload>,
+) -> Result<(), AppError> {
+    Err(AppError::new(
+        "Changing files inside an archive needs the 7-Zip engine, which 9-zip for Linux does not have.",
+    ))
+}
+
 #[tauri::command]
 pub async fn extract_archive_files(
     options: ExtractOptions,
@@ -123,11 +195,27 @@ pub fn delete_to_recycle_bin(paths: Vec<String>) -> Result<(), AppError> {
     system_fs::move_to_recycle_bin(&paths)
 }
 
+/// The command line 9-zip acts on: its own arguments, or on Windows the whole
+/// Explorer selection gathered by `explorer_handoff`.
+static LAUNCH_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Sets the arguments `get_launch_action` reports (once, at start-up).
+pub fn set_launch_args(args: Vec<String>) {
+    let _ = LAUNCH_ARGS.set(args);
+}
+
+fn launch_args() -> Vec<String> {
+    LAUNCH_ARGS
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::env::args().skip(1).collect())
+}
+
 #[tauri::command]
 pub fn get_launch_action() -> Result<Option<crate::models::LaunchAction>, AppError> {
     // `9-zip.exe <action> <path>...` from Explorer menus, or `9-zip.exe <path>`
     // from a file association.
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = launch_args();
     Ok(match args.as_slice() {
         [] => None,
         [path] if std::path::Path::new(path).exists() => Some(crate::models::LaunchAction {
@@ -142,6 +230,75 @@ pub fn get_launch_action() -> Result<Option<crate::models::LaunchAction>, AppErr
             target_paths: paths.to_vec(),
         }),
     })
+}
+
+/// Which archive engines are available, for the window and the About box.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineInfo {
+    /// True when 7z.dll is next to 9-zip.exe and works.
+    pub seven_zip: bool,
+    pub dll_path: Option<String>,
+    /// Every extension 9-zip can open (lower case, without the dot).
+    pub extensions: Vec<String>,
+    /// The extensions that open inside 9-zip on a double-click.
+    pub open_extensions: Vec<String>,
+    /// The names of all formats 9-zip can open.
+    pub formats: Vec<String>,
+}
+
+#[tauri::command]
+pub fn get_engine_info() -> EngineInfo {
+    use crate::engine::format_router;
+    let extensions = format_router::readable_extensions();
+    let open_extensions = format_router::open_extensions();
+    let mut formats: Vec<String> = [
+        "9Z", "ZIP", "7Z", "TAR", "GZ", "BZ2", "XZ", "ZST", "LZ4", "BR",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    #[cfg(windows)]
+    let (seven_zip, dll_path) = {
+        use crate::engine::sevenzip_bridge as bridge;
+        formats.extend(bridge::formats().into_iter().map(|f| f.name));
+        (
+            bridge::available(),
+            bridge::dll_path().map(|p| p.to_string_lossy().to_string()),
+        )
+    };
+    #[cfg(not(windows))]
+    let (seven_zip, dll_path) = (false, None);
+    EngineInfo {
+        seven_zip,
+        dll_path,
+        extensions,
+        open_extensions,
+        formats,
+    }
+}
+
+/// The archive type of a file found from its contents ("ZIP", "Nsis",
+/// "Iso", ...), or None when it is not an archive 9-zip can open.
+#[tauri::command]
+pub async fn detect_archive(path: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use crate::engine::format_router::{Engine, choose};
+        let p = std::path::Path::new(&path);
+        if !p.is_file() {
+            return None;
+        }
+        match choose(p).ok()? {
+            Engine::Native(f) => Some(format!("{:?}", f)),
+            #[cfg(windows)]
+            Engine::Bridge => crate::engine::sevenzip_bridge::format_name(p),
+            #[cfg(not(windows))]
+            Engine::Bridge => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
@@ -159,7 +316,9 @@ pub fn register_shell_menu() -> Result<(), AppError> {
         }));
     }
     #[cfg(windows)]
-    return crate::engine::context_menu::register_shell_context_menu();
+    return crate::engine::context_menu::register_shell_context_menu(
+        crate::engine::context_menu::Scope::CurrentUser,
+    );
     #[cfg(not(windows))]
     return crate::engine::linux_menu::register_shell_context_menu();
 }
@@ -168,7 +327,9 @@ pub fn register_shell_menu() -> Result<(), AppError> {
 #[tauri::command]
 pub fn unregister_shell_menu() -> Result<(), AppError> {
     #[cfg(windows)]
-    return crate::engine::context_menu::unregister_shell_context_menu();
+    return crate::engine::context_menu::unregister_shell_context_menu(
+        crate::engine::context_menu::Scope::CurrentUser,
+    );
     #[cfg(not(windows))]
     return crate::engine::linux_menu::unregister_shell_context_menu();
 }
@@ -344,6 +505,7 @@ fn extract_to_temp(
         overwrite: true,
         task_id: format!("temp_{}", stamp),
         entries: Some(entries.clone()),
+        allow_large: false,
     };
     extract::extract_archive(
         options,

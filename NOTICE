@@ -1,15 +1,36 @@
 9-zip - Archive Manager for Windows
-Version 1.2.0
+Version 1.5.2
 
 Developed by:
 Prof. Dattaraj S. Vidyasagar & Prof. Yash D. Vidyasagar
 for Vidyasagar Academy
 
-Official Website: https://vsa.edu.in/
+Official Website: https://vsa.edu.in/software/
 Software Catalog: https://github.com/dsvakola/software
 Repository: https://github.com/dsvakola/9-zip
 Contact: softinquiry@vsa.edu.in
-Logo: E:\Claude\logo.png
+Logo: src-tauri/icons (in the 9-zip source folder)
 
 Copyright © 2026 Prof. Dattaraj S. Vidyasagar & Prof. Yash D. Vidyasagar.
 Licensed under the GNU General Public License Version 3 (GPL-3.0-only).
+
+Third-party software (Windows version)
+
+9-zip uses two original, unchanged files from 7-Zip 26.02 (7z.dll and
+7z.sfx). They are separate files, shared under 7-Zip's own licence, the
+GNU LGPL. 7-Zip is Copyright (C) 1999-2026 Igor Pavlov,
+https://www.7-zip.org/ . Some parts of 7-Zip are under BSD licences, and the
+RAR decoder carries the unRAR restriction below. See "7-Zip License.txt" next
+to 9-zip.exe. The source code of 7-Zip is available at https://www.7-zip.org/
+and https://github.com/ip7z/7zip .
+
+9-zip uses 7z.dll to open, list, test and extract archives, and to create and
+change 7z, ZIP, TAR and WIM archives.
+
+unRAR restriction: the RAR decoder in 7z.dll comes from unRAR source code. It
+may be used only to read RAR archives, never to develop a RAR (WinRAR)
+compatible archiver. 9-zip only reads RAR archives and cannot create them.
+
+9-zip loads only the 7z.dll it was released with (checked by SHA-256). To use
+another build of 7z.dll, change DLL_SHA256 in
+src-tauri/src/engine/sevenzip_bridge.rs and rebuild 9-zip from its source code.

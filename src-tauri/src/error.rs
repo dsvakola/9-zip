@@ -57,6 +57,23 @@ impl AppError {
         }
     }
 
+    /// The archive unpacks to far more than its own size (a possible "zip
+    /// bomb"); the window asks before going on.
+    pub fn large_unpack(unpacked: u64, packed: u64) -> Self {
+        let gb = |b: u64| format!("{:.2} GB", b as f64 / 1_073_741_824.0);
+        let mb = |b: u64| format!("{:.2} MB", b as f64 / 1_048_576.0);
+        Self {
+            message: format!(
+                "This archive is {} but unpacks to {} or more ({} times its size). \
+                 Archives made to fill the disk (\"zip bombs\") look like this.",
+                mb(packed),
+                gb(unpacked),
+                unpacked / packed.max(1)
+            ),
+            code: Some("large_unpack"),
+        }
+    }
+
     pub fn is_cancel(&self) -> bool {
         self.message.contains("cancelled")
     }

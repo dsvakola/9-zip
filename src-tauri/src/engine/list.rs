@@ -17,8 +17,17 @@ pub fn list_archive_contents(
         )));
     }
 
-    let format = CompressionFormat::from_path(archive_path)
-        .ok_or_else(|| AppError::new(format!("Unsupported archive format: {}", archive_path)))?;
+    let format = match crate::engine::format_router::choose(path)? {
+        crate::engine::format_router::Engine::Native(format) => format,
+        #[cfg(windows)]
+        crate::engine::format_router::Engine::Bridge => {
+            return crate::engine::sevenzip_bridge::list(path, password.as_deref());
+        }
+        #[cfg(not(windows))]
+        crate::engine::format_router::Engine::Bridge => {
+            return Err(AppError::new("Unsupported archive format"));
+        }
+    };
 
     match format {
         CompressionFormat::NineZ => crate::engine::nine_z_format::list_nine_z(path),

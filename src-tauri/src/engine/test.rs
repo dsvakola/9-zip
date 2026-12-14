@@ -100,8 +100,23 @@ pub fn test_archive(
     progress: &Channel<ProgressPayload>,
 ) -> Result<TestReport, AppError> {
     let path = Path::new(archive_path);
-    let format = CompressionFormat::from_path(archive_path)
-        .ok_or_else(|| AppError::new(format!("Unsupported archive format: {}", archive_path)))?;
+    let format = match crate::engine::format_router::choose(path)? {
+        crate::engine::format_router::Engine::Native(format) => format,
+        #[cfg(windows)]
+        crate::engine::format_router::Engine::Bridge => {
+            return crate::engine::sevenzip_bridge::test(
+                path,
+                password,
+                task_id,
+                cancel_flag,
+                progress,
+            );
+        }
+        #[cfg(not(windows))]
+        crate::engine::format_router::Engine::Bridge => {
+            return Err(AppError::new("Unsupported archive format"));
+        }
+    };
     let packed_size = path.metadata()?.len();
     let mut meter = Meter {
         progress,
@@ -303,6 +318,7 @@ mod tests {
                 task_id: format!("{}", out.display()).replace(['\\', ':', '/', '.'], "_"),
                 recovery: Default::default(),
                 encrypt_names: true,
+                advanced: Default::default(),
             },
             Arc::new(AtomicBool::new(false)),
             &channel(),
@@ -371,6 +387,7 @@ mod tests {
                     task_id: format!("sample_{:?}", format),
                     recovery: Default::default(),
                     encrypt_names: true,
+                    advanced: Default::default(),
                 },
                 Arc::new(AtomicBool::new(false)),
                 &channel(),
@@ -395,6 +412,7 @@ mod tests {
                     overwrite: true,
                     task_id: format!("pick_{:?}", format),
                     entries: Some(vec!["src/sub".to_string()]),
+                    allow_large: false,
                 },
                 Arc::new(AtomicBool::new(false)),
                 &channel(),
@@ -442,6 +460,7 @@ mod tests {
                     task_id: format!("pw_{:?}", format),
                     recovery: Default::default(),
                     encrypt_names: true,
+                    advanced: Default::default(),
                 },
                 Arc::new(AtomicBool::new(false)),
                 &channel(),
@@ -471,6 +490,7 @@ mod tests {
                         overwrite: true,
                         task_id: format!("pwx_{:?}", format),
                         entries: None,
+                        allow_large: false,
                     },
                     Arc::new(AtomicBool::new(false)),
                     &channel(),
@@ -533,6 +553,7 @@ mod tests {
                 overwrite: true,
                 task_id: "damaged_zip".to_string(),
                 entries: None,
+                allow_large: false,
             },
             Arc::new(AtomicBool::new(false)),
             &channel(),

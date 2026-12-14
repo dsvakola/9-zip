@@ -17,6 +17,10 @@
           <div class="dropdown-menu">
             <div class="menu-entry" id="m-open">Open <span class="shortcut">Enter</span></div>
             <div class="menu-entry" id="m-open-inside">Open Inside <span class="shortcut">Ctrl+PgDn</span></div>
+            <div class="menu-entry" id="m-open-archive">Open Archive... <span class="shortcut">Ctrl+O</span></div>
+            <div class="menu-separator"></div>
+            <div class="menu-entry" id="m-extract-here">Extract Here</div>
+            <div class="menu-entry" id="m-extract-to">Extract to Folder</div>
             <div class="menu-separator"></div>
             <div class="menu-entry" id="m-view">View <span class="shortcut">F3</span></div>
             <div class="menu-entry" id="m-edit">Edit <span class="shortcut">F4</span></div>
@@ -208,7 +212,7 @@
         <div class="status-cell status-selection" id="status-selection">0 / 0 object(s) selected</div>
         <div class="status-cell status-size" id="status-size">0 B</div>
         <div class="status-cell status-total" id="status-total">0 items</div>
-        <div class="status-cell status-brand">9-zip · Vidyasagar Academy</div>
+        <div class="status-cell status-brand" id="status-brand">Vidyasagar Academy</div>
       </footer>
     </div>
 
@@ -242,6 +246,7 @@
                 <option value="zstd">zstd</option>
                 <option value="lz4">lz4</option>
                 <option value="brotli">brotli</option>
+                <option value="wim" class="needs-engine">wim</option>
               </select>
             </div>
             <div class="form-group">
@@ -266,6 +271,90 @@
               </select>
             </div>
           </div>
+
+          <!-- 7-Zip's options (7z, zip, tar, wim with the 7-Zip engine) -->
+          <fieldset class="seven-options hidden" id="seven-options">
+            <legend>7-Zip options</legend>
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="select-method">Compression method:</label>
+                <select id="select-method" class="m-input"></select>
+              </div>
+              <div class="form-group">
+                <label for="select-dictionary">Dictionary size:</label>
+                <select id="select-dictionary" class="m-input">
+                  <option value="" selected>Auto</option>
+                  <option value="64k">64 KB</option>
+                  <option value="1m">1 MB</option>
+                  <option value="4m">4 MB</option>
+                  <option value="16m">16 MB</option>
+                  <option value="32m">32 MB</option>
+                  <option value="64m">64 MB</option>
+                  <option value="128m">128 MB</option>
+                  <option value="256m">256 MB</option>
+                  <option value="512m">512 MB</option>
+                  <option value="1536m">1536 MB</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="select-word">Word size:</label>
+                <select id="select-word" class="m-input">
+                  <option value="" selected>Auto</option>
+                  <option value="8">8</option>
+                  <option value="16">16</option>
+                  <option value="24">24</option>
+                  <option value="32">32</option>
+                  <option value="48">48</option>
+                  <option value="64">64</option>
+                  <option value="96">96</option>
+                  <option value="128">128</option>
+                  <option value="192">192</option>
+                  <option value="256">256</option>
+                  <option value="273">273</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="select-solid">Solid block size:</label>
+                <select id="select-solid" class="m-input">
+                  <option value="" selected>Auto</option>
+                  <option value="off">Non-solid</option>
+                  <option value="16m">16 MB</option>
+                  <option value="64m">64 MB</option>
+                  <option value="256m">256 MB</option>
+                  <option value="1g">1 GB</option>
+                  <option value="4g">4 GB</option>
+                  <option value="on">Solid (one block)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="input-volume">Split to volumes, bytes:</label>
+                <input type="text" id="input-volume" class="m-input" list="volume-sizes" placeholder="No split" />
+                <datalist id="volume-sizes">
+                  <option value="10M"></option>
+                  <option value="100M"></option>
+                  <option value="650M"></option>
+                  <option value="700M"></option>
+                  <option value="4092M"></option>
+                  <option value="4480M"></option>
+                  <option value="8128M"></option>
+                </datalist>
+              </div>
+              <div class="form-group">
+                <label for="select-update-mode">Update mode:</label>
+                <select id="select-update-mode" class="m-input">
+                  <option value="addReplace" selected>Add and replace files</option>
+                  <option value="update">Update and add files</option>
+                  <option value="freshen">Freshen existing files</option>
+                  <option value="synchronize">Synchronize files</option>
+                </select>
+              </div>
+            </div>
+            <div class="check-row">
+              <label><input type="checkbox" id="compress-sfx" /> Create SFX archive (self-extracting .exe)</label>
+            </div>
+          </fieldset>
 
           <!-- The .9z Advisory Notice -->
           <div id="nine-z-advisory" class="advisory-box">
@@ -312,9 +401,9 @@
           </fieldset>
 
 
-          <div class="summary-line" id="compress-summary">Selected: 0 items</div>
         </div>
         <div class="modal-actions">
+          <div class="actions-note" id="compress-summary">Selected: 0 items</div>
           <button id="btn-start-compress" class="btn-dialog-ok">OK</button>
           <button id="btn-cancel-compress-dialog" class="btn-dialog-cancel">Cancel</button>
         </div>

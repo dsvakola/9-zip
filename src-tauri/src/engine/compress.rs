@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use walkdir::WalkDir;
 use zip::ZipWriter;
@@ -22,9 +22,25 @@ pub struct InputFileItem {
     pub is_dir: bool,
 }
 
+/// Lists every file and folder to be packed, with the total size.
+#[cfg(test)]
 pub fn scan_inputs(input_paths: &[String]) -> Result<(Vec<InputFileItem>, u64), AppError> {
+    scan_inputs_with(input_paths, &mut |_, _| true)
+}
+
+/// Like `scan_inputs`, but calls `tick(files found, bytes found)` about four
+/// times a second; when `tick` returns false the scan stops as cancelled.
+pub fn scan_inputs_with(
+    input_paths: &[String],
+    tick: &mut dyn FnMut(usize, u64) -> bool,
+) -> Result<(Vec<InputFileItem>, u64), AppError> {
     let mut items = Vec::new();
     let mut total_bytes = 0u64;
+    // The first tick comes at once, then about four times a second.
+    let tick_every = Duration::from_millis(250);
+    let mut last_tick = Instant::now()
+        .checked_sub(tick_every)
+        .unwrap_or_else(Instant::now);
 
     for input_str in input_paths {
         let p = Path::new(input_str);
@@ -53,6 +69,12 @@ pub fn scan_inputs(input_paths: &[String]) -> Result<(Vec<InputFileItem>, u64), 
         } else if p.is_dir() {
             let prefix_parent = p.parent().unwrap_or(p);
             for entry in WalkDir::new(p).into_iter().filter_map(|e| e.ok()) {
+                if last_tick.elapsed() >= tick_every {
+                    last_tick = Instant::now();
+                    if !tick(items.len(), total_bytes) {
+                        return Err(AppError::new("Compression cancelled by user"));
+                    }
+                }
                 let entry_path = entry.path();
                 let rel = match entry_path.strip_prefix(prefix_parent) {
                     Ok(r) => r.to_string_lossy().replace('\\', "/"),
@@ -178,8 +200,58 @@ pub fn compress_archive(
     // Find out at once if Windows lets 9-zip save in the chosen folder.
     check_output_folder(Path::new(&options.output_path))?;
 
-    let (items, total_bytes) = scan_inputs(&options.input_paths)?;
+    let (items, total_bytes) = scan_inputs_with(&options.input_paths, &mut |files, bytes| {
+        let _ = progress.send(ProgressPayload {
+            task_id: task_id.clone(),
+            phase: "scanning".to_string(),
+            current_file: format!("Scanning input files... {} found", files),
+            files_processed: files,
+            total_files: 0,
+            bytes_processed: bytes,
+            total_bytes: 0,
+            percent: 0.0,
+            speed_mb_per_sec: 0.0,
+        });
+        !TaskManager::is_cancelled(&cancel_flag)
+    })?;
     let total_files = items.len();
+
+    // 7z, ZIP, TAR and WIM: the 7-Zip engine, with all of 7-Zip's options
+    // (methods, dictionary, solid blocks, parts, self-extractor, updating).
+    #[cfg(windows)]
+    {
+        use crate::engine::sevenzip_bridge::{self as bridge, writer};
+        if writer::handles(options.format) && bridge::available() {
+            let output = Path::new(&options.output_path);
+            let adv = &options.advanced;
+            if output.is_file()
+                && adv.volume_size.is_none()
+                && !adv.sfx
+                && let Some(mode) = adv.update_mode
+            {
+                // Like 7-Zip: adding to an archive that exists updates it.
+                return writer::modify(
+                    output,
+                    options.password.as_deref(),
+                    &crate::models::ArchiveChange::Add {
+                        paths: options.input_paths.clone(),
+                        folder: String::new(),
+                        mode,
+                    },
+                    Some((&options, &items)),
+                    task_id,
+                    &cancel_flag,
+                    progress,
+                );
+            }
+            return writer::create(&items, &options, &cancel_flag, progress);
+        }
+    }
+    if options.format == CompressionFormat::Wim {
+        return Err(AppError::new(
+            "WIM archives are made with the 7-Zip engine (7z.dll), which is not available.",
+        ));
+    }
 
     match options.format {
         CompressionFormat::NineZ => {
@@ -349,6 +421,8 @@ pub fn compress_archive(
             let mut encoder = tar.into_inner()?;
             encoder.flush()?;
         }
+        // Handled above (7-Zip engine) or refused.
+        CompressionFormat::Wim => {}
     }
 
     let _ = progress.send(ProgressPayload {

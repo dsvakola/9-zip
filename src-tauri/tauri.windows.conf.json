@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "vendor/7-zip/7z.dll": "7z.dll",
+      "vendor/7-zip/7z.sfx": "7z.sfx",
+      "vendor/7-zip/License.txt": "7-Zip License.txt"
+    }
+  }
+}

@@ -179,6 +179,7 @@ mod tests {
                 task_id: "props".to_string(),
                 recovery: RecoveryLevel::High,
                 encrypt_names: true,
+                advanced: Default::default(),
             },
             Arc::new(AtomicBool::new(false)),
             &Channel::<ProgressPayload>::new(|_| Ok(())),

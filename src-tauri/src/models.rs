@@ -23,6 +23,9 @@ pub enum CompressionFormat {
     Lz4,
     #[serde(rename = "brotli")]
     Brotli,
+    /// Windows Imaging Format; made by the 7-Zip engine (Windows only).
+    #[serde(rename = "wim")]
+    Wim,
 }
 
 #[allow(dead_code)]
@@ -39,6 +42,7 @@ impl CompressionFormat {
             Self::Zstd => "tar.zst",
             Self::Lz4 => "tar.lz4",
             Self::Brotli => "tar.br",
+            Self::Wim => "wim",
         }
     }
 
@@ -54,6 +58,7 @@ impl CompressionFormat {
             Self::Zstd => "ZSTD (TAR.ZST) - Real-Time Ultra Fast",
             Self::Lz4 => "LZ4 (TAR.LZ4) - Extreme Speed Throughput",
             Self::Brotli => "BROTLI (TAR.BR) - Web & Text Optimized",
+            Self::Wim => "WIM - Windows Imaging Format",
         }
     }
 
@@ -142,6 +147,79 @@ pub struct CompressOptions {
     /// "Encrypt file names").
     #[serde(default = "default_true")]
     pub encrypt_names: bool,
+    /// 7-Zip's options (method, dictionary, volumes, ...).
+    #[serde(flatten)]
+    pub advanced: AdvancedOptions,
+}
+
+/// 7-Zip's Add-to-archive options; used when the 7-Zip engine is present.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvancedOptions {
+    /// Method: "LZMA2", "LZMA", "PPMd", "BZip2", "Deflate", "Deflate64", "Copy".
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Dictionary size as 7-Zip writes it, e.g. "64m", "1536k".
+    #[serde(default)]
+    pub dictionary: Option<String>,
+    /// Word size (fast bytes / PPMd order).
+    #[serde(default)]
+    pub word_size: Option<u32>,
+    /// 7z solid block: "off", "on" (one block) or a size such as "4g".
+    #[serde(default)]
+    pub solid: Option<String>,
+    /// Split into parts of this many bytes (name.7z.001, .002, ...).
+    #[serde(default)]
+    pub volume_size: Option<u64>,
+    /// Make a self-extracting program (.exe); 7z only.
+    #[serde(default)]
+    pub sfx: bool,
+    /// When the archive already exists (7z, ZIP, TAR, WIM): how to change it.
+    /// None replaces the whole archive (the old one goes to the Recycle Bin).
+    #[serde(default)]
+    pub update_mode: Option<UpdateMode>,
+}
+
+/// 7-Zip's update modes for adding files to an existing archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateMode {
+    /// Add all files; replace files with the same name.
+    #[default]
+    AddReplace,
+    /// Add new files; replace only files that are newer on disk.
+    Update,
+    /// Replace only files already in the archive that are newer on disk.
+    Freshen,
+    /// Like Update, and remove archive files that are not on disk.
+    Synchronize,
+}
+
+/// A change inside an existing archive (7z, ZIP, TAR, WIM).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum ArchiveChange {
+    /// Remove these archive paths (a folder takes everything inside it).
+    Delete { paths: Vec<String> },
+    /// Rename one archive path (a folder renames everything inside it).
+    Rename { from: String, to: String },
+    /// Add files and folders from disk into `folder` inside the archive.
+    Add {
+        paths: Vec<String>,
+        #[serde(default)]
+        folder: String,
+        #[serde(default)]
+        mode: UpdateMode,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModifyOptions {
+    pub archive_path: String,
+    pub password: Option<String>,
+    pub task_id: String,
+    pub change: ArchiveChange,
 }
 
 fn default_true() -> bool {
@@ -160,6 +238,10 @@ pub struct ExtractOptions {
     /// None extracts everything.
     #[serde(default)]
     pub entries: Option<Vec<String>>,
+    /// The user agreed to unpack an archive that grows far beyond its own
+    /// size (see `extract::check_unpack_size`).
+    #[serde(default)]
+    pub allow_large: bool,
 }
 
 impl ExtractOptions {

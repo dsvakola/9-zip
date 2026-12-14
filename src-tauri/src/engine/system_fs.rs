@@ -22,85 +22,122 @@ use windows::core::PCWSTR;
 #[cfg(not(windows))]
 pub use super::linux::{get_logical_drives, move_to_recycle_bin};
 
+/// Looks at one drive. Slow drives (a sleeping disk, a disconnected network
+/// share, an empty DVD drive) can take seconds, so this runs on its own thread.
+#[cfg(windows)]
+fn probe_drive(drive_str: String) -> Option<DriveItem> {
+    let trimmed = drive_str.trim_end_matches('\\').to_string();
+    let mut wide_drive: Vec<u16> = drive_str.encode_utf16().collect();
+    wide_drive.push(0);
+
+    let drive_type_code = unsafe { GetDriveTypeW(PCWSTR(wide_drive.as_ptr())) };
+    let drive_type = match drive_type_code {
+        2 => "Removable",
+        3 => "Fixed",
+        4 => "Network",
+        5 => "CD-ROM",
+        6 => "RAM Disk",
+        _ => "Unknown",
+    }
+    .to_string();
+
+    let mut free_bytes_avail = 0u64;
+    let mut total_bytes = 0u64;
+    let mut total_free = 0u64;
+    let success = unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide_drive.as_ptr()),
+            Some(&mut free_bytes_avail),
+            Some(&mut total_bytes),
+            Some(&mut total_free),
+        )
+    };
+
+    // Only include drives that are accessible or fixed/removable with storage
+    let is_accessible = Path::new(&drive_str).exists();
+    if !(is_accessible && (drive_type_code == 3 || drive_type_code == 2 || total_bytes > 0)) {
+        return None;
+    }
+    Some(DriveItem {
+        letter: trimmed.clone(),
+        label: if success.is_ok() {
+            format!(
+                "{} ({})",
+                if drive_type == "Fixed" {
+                    "Local Disk"
+                } else {
+                    &drive_type
+                },
+                trimmed
+            )
+        } else {
+            trimmed.clone()
+        },
+        total_bytes: if success.is_ok() { total_bytes } else { 0 },
+        free_bytes: if success.is_ok() { free_bytes_avail } else { 0 },
+        drive_type,
+    })
+}
+
 #[cfg(windows)]
 pub fn get_logical_drives() -> Result<Vec<DriveItem>, AppError> {
-    let mut drives = Vec::new();
-    let mut buffer = [0u16; 512];
-    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buffer)) };
-    if len == 0 {
-        // Fallback: at least return C:\
-        drives.push(DriveItem {
-            letter: "C:".to_string(),
-            label: "Local Disk (C:)".to_string(),
-            total_bytes: 0,
-            free_bytes: 0,
-            drive_type: "Fixed".to_string(),
-        });
-        return Ok(drives);
-    }
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
+    let mut buffer = [0u16; 512];
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buffer)) } as usize;
+
+    let mut names = Vec::new();
     let mut start = 0;
-    for i in 0..len as usize {
+    for i in 0..len.min(buffer.len()) {
         if buffer[i] == 0 {
             if i > start {
-                let slice = &buffer[start..i];
-                let drive_str = String::from_utf16_lossy(slice);
-                let trimmed = drive_str.trim_end_matches('\\');
-
-                let mut wide_drive: Vec<u16> = drive_str.encode_utf16().collect();
-                wide_drive.push(0);
-
-                let drive_type_code = unsafe { GetDriveTypeW(PCWSTR(wide_drive.as_ptr())) };
-                let drive_type = match drive_type_code {
-                    2 => "Removable",
-                    3 => "Fixed",
-                    4 => "Network",
-                    5 => "CD-ROM",
-                    6 => "RAM Disk",
-                    _ => "Unknown",
-                }
-                .to_string();
-
-                let mut free_bytes_avail = 0u64;
-                let mut total_bytes = 0u64;
-                let mut total_free = 0u64;
-
-                let success = unsafe {
-                    GetDiskFreeSpaceExW(
-                        PCWSTR(wide_drive.as_ptr()),
-                        Some(&mut free_bytes_avail),
-                        Some(&mut total_bytes),
-                        Some(&mut total_free),
-                    )
-                };
-
-                // Only include drives that are accessible or fixed/removable with storage
-                let is_accessible = Path::new(&drive_str).exists();
-                if is_accessible
-                    && (drive_type_code == 3 || drive_type_code == 2 || total_bytes > 0)
-                {
-                    drives.push(DriveItem {
-                        letter: trimmed.to_string(),
-                        label: if success.is_ok() {
-                            format!(
-                                "{} ({})",
-                                if drive_type == "Fixed" {
-                                    "Local Disk"
-                                } else {
-                                    &drive_type
-                                },
-                                trimmed
-                            )
-                        } else {
-                            trimmed.to_string()
-                        },
-                        total_bytes: if success.is_ok() { total_bytes } else { 0 },
-                        free_bytes: if success.is_ok() { free_bytes_avail } else { 0 },
-                        drive_type,
-                    });
-                }
+                names.push(String::from_utf16_lossy(&buffer[start..i]));
             }
             start = i + 1;
+        }
+    }
+
+    // Ask every drive at the same time; wait at most 1.5 seconds in total so
+    // one slow drive can never delay the start of the program.
+    let (tx, rx) = mpsc::channel();
+    let count = names.len();
+    for name in names.iter().cloned() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let answer = probe_drive(name.clone());
+            let _ = tx.send((name, answer));
+        });
+    }
+    drop(tx);
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut drives = Vec::new();
+    let mut answered = Vec::new();
+    for _ in 0..count {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok((name, answer)) => {
+                answered.push(name);
+                drives.extend(answer);
+            }
+            Err(_) => break,
+        }
+    }
+
+    // A fixed disk that did not answer in time (a sleeping disk) is still
+    // listed, without its size, so it can be chosen.
+    for name in names.iter().filter(|n| !answered.contains(n)) {
+        let mut w: Vec<u16> = name.encode_utf16().collect();
+        w.push(0);
+        if unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } == 3 {
+            let letter = name.trim_end_matches('\\').to_string();
+            drives.push(DriveItem {
+                label: letter.clone(),
+                letter,
+                total_bytes: 0,
+                free_bytes: 0,
+                drive_type: "Fixed".to_string(),
+            });
         }
     }
 
@@ -197,26 +234,9 @@ pub fn list_directory_entries(dir_path: &str) -> Result<Vec<FileItem>, AppError>
     Ok(entries)
 }
 
+/// Every type the engines read (RAR, ISO, CAB, MSI, VHD, ... on Windows).
 fn is_archive_file(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower.ends_with(".9z")
-        || lower.ends_with(".zip")
-        || lower.ends_with(".7z")
-        || lower.ends_with(".tar")
-        || lower.ends_with(".gz")
-        || lower.ends_with(".tgz")
-        || lower.ends_with(".bz2")
-        || lower.ends_with(".tbz2")
-        || lower.ends_with(".xz")
-        || lower.ends_with(".txz")
-        || lower.ends_with(".zst")
-        || lower.ends_with(".tzst")
-        || lower.ends_with(".lz4")
-        || lower.ends_with(".br")
-        || lower.ends_with(".rar")
-        || lower.ends_with(".iso")
-        || lower.ends_with(".cab")
-        || lower.ends_with(".wim")
+    crate::engine::format_router::is_archive_name(name)
 }
 
 #[cfg(windows)]

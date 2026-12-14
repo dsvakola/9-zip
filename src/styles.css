@@ -413,6 +413,15 @@ body {
   fill: #7f8c8d;
 }
 
+/* Lock after the name of an encrypted item inside an archive */
+.enc-mark {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  margin-left: 4px;
+  fill: #c0392b;
+}
+
 .grid-empty {
   display: flex;
   align-items: center;
@@ -532,6 +541,11 @@ body {
   max-width: 640px;
 }
 
+/* Fits the smallest window (800 x 520) without a scroll bar. */
+.compress-window .modal-content {
+  gap: 7px;
+}
+
 .advisory-badges {
   font-size: 11.5px;
 }
@@ -638,12 +652,12 @@ body {
   margin-top: 4px;
 }
 
-.summary-line {
-  font-size: 11px;
-  color: #555;
-  background-color: #ffffff;
-  border: 1px solid #d4d4d4;
-  padding: 4px 8px;
+/* A short note at the left of a dialog's button row. */
+.actions-note {
+  margin-right: auto;
+  align-self: center;
+  font-size: 11.5px;
+  color: #444;
 }
 
 /* ADVISORY CARD */
@@ -838,6 +852,13 @@ body {
   margin: 0 0 10px;
 }
 
+.seven-options {
+  border: 1px solid #d0d0d0;
+  padding: 6px 10px 8px;
+  margin: 0 0 10px;
+}
+
+.seven-options legend,
 .encryption-group legend {
   padding: 0 4px;
   font-size: 12px;
@@ -895,6 +916,8 @@ body.dialog-mode .modal-window {
      sized to fit the dialog exactly, with no scroll bar and no grey margin. */
   width: 520px;
   max-width: none;
+  /* Never narrower than set, even if the window is a pixel narrower. */
+  flex-shrink: 0;
 }
 
 body.dialog-mode .modal-window.progress-window {

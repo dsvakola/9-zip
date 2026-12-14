@@ -6,10 +6,19 @@
 
 fn main() {
     // Run by the installer: add or remove the Explorer menu, then exit.
+    // The per-machine installer adds "--all-users".
+    let all_users = std::env::args().nth(2).as_deref() == Some("--all-users");
     match std::env::args().nth(1).as_deref() {
-        Some("--register-shell") => std::process::exit(nine_z_lib::register_shell(true)),
-        Some("--unregister-shell") => std::process::exit(nine_z_lib::register_shell(false)),
+        Some("--register-shell") => std::process::exit(nine_z_lib::register_shell(true, all_users)),
+        Some("--unregister-shell") => {
+            std::process::exit(nine_z_lib::register_shell(false, all_users))
+        }
         _ => {
+            // Several items selected in Explorer: one 9-zip does them all.
+            #[cfg(windows)]
+            if !nine_z_lib::gather_explorer_selection() {
+                return;
+            }
             // Without WebView2 the window cannot be drawn: explain, then exit.
             // (On Linux the packages bring WebKitGTK with them.)
             #[cfg(windows)]

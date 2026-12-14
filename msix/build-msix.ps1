@@ -1,5 +1,5 @@
 # Builds Release\9-zip-Archiver_<version>_x64.msix from the release build of 9-zip.
-#   1. npx tauri build --bundles nsis   (makes src-tauri\target\release\9-zip.exe)
+#   1. 'Build 9-zip.bat'   (makes src-tauri\target\release\9-zip.exe)
 #   2. powershell -ExecutionPolicy Bypass -File msix\build-msix.ps1
 # The package is unsigned: the Microsoft Store signs it on submission.
 
@@ -34,6 +34,11 @@ if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force "$stage\Assets" | Out-Null
 Copy-Item $exe "$stage\9-zip.exe"
 Copy-Item $shellDll "$stage\ninezip_shell.dll"
+# The 7-Zip engine (official, unmodified 7z.dll, GNU LGPL) and its licence,
+# next to 9-zip.exe, where 9-zip loads it from.
+Copy-Item "$root\src-tauri\vendor\7-zip\7z.dll" "$stage\7z.dll"
+Copy-Item "$root\src-tauri\vendor\7-zip\7z.sfx" "$stage\7z.sfx"
+Copy-Item "$root\src-tauri\vendor\7-zip\License.txt" "$stage\7-Zip License.txt"
 Copy-Item "$PSScriptRoot\Assets\*" "$stage\Assets\"
 foreach ($f in "NOTICE", "README.md") { Copy-Item "$root\$f" "$stage\$f" }
 
